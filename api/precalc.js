@@ -1,3 +1,6 @@
+
+// B3 aberta (10h-17h BRT, seg-sex): volume parcial NAO normalizado por horario nao entra no score
+function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<=17; }
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.method === "OPTIONS") return res.status(200).end();
@@ -206,7 +209,7 @@ export default async function handler(req, res) {
       if (bollinger.position==="ABAIXO_BANDA_INFERIOR") pontosAlta+=2;
       else if (bollinger.position==="ACIMA_BANDA_SUPERIOR") pontosBaixa+=2;
       if (bollinger.squeeze) pontosAlta++;
-      if (volRatio>1.5) pontosAlta++; // volume so confirma, nunca penaliza (intraday nao normalizado)
+      if (volRatio>1.5&&!b3Aberto()) pontosAlta++; // volume so confirma, nunca penaliza (intraday nao normalizado)
       if (vwapVal&&precoAtual>vwapVal) pontosAlta+=2; else if (vwapVal) pontosBaixa+=2;
       // v1.2: tendencia antiga removida do score (ver engine-core trendStructure)
 
