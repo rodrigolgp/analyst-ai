@@ -16,7 +16,7 @@ export default async function handler(req, res) {
   const minutos = horaBrasilia.getMinutes();
   const diaSemana = horaBrasilia.getDay();
 
-  if (diaSemana === 0 || diaSemana === 6 || hora < 10 || hora >= 18) {
+  if (diaSemana === 0 || diaSemana === 6 || hora < 10 || hora >= 18.5) {
     return res.status(200).json({ ok: true, msg: "Fora do horario de mercado" });
   }
 
