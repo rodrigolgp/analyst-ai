@@ -76,6 +76,7 @@ export default async function handler(req, res) {
           lucro_total: 0,
           resultado_pct: 0,
           atlas_acertou: null,
+          operation_schema_version: 2, // R/R nunca e persistido: sempre recalculado pelo engine-core ao carregar
         };
         ops.push(op);
         await redisSet(ops);
