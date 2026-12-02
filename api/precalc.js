@@ -206,12 +206,9 @@ export default async function handler(req, res) {
       if (bollinger.position==="ABAIXO_BANDA_INFERIOR") pontosAlta+=2;
       else if (bollinger.position==="ACIMA_BANDA_SUPERIOR") pontosBaixa+=2;
       if (bollinger.squeeze) pontosAlta++;
-      if (volRatio>1.5) pontosAlta++; else if (volRatio<0.7) pontosBaixa++;
+      if (volRatio>1.5) pontosAlta++; // volume so confirma, nunca penaliza (intraday nao normalizado)
       if (vwapVal&&precoAtual>vwapVal) pontosAlta+=2; else if (vwapVal) pontosBaixa+=2;
-      if (tendencia==="ALTA_FORTE") pontosAlta+=3;
-      else if (tendencia==="ALTA") pontosAlta+=2;
-      else if (tendencia==="BAIXA_FORTE") pontosBaixa+=3;
-      else if (tendencia==="BAIXA") pontosBaixa+=2;
+      // v1.2: tendencia antiga removida do score (ver engine-core trendStructure)
 
       const total = pontosAlta+pontosBaixa;
       const confScore = total>0 ? Math.round((pontosAlta/total)*100) : 50;
@@ -223,7 +220,7 @@ export default async function handler(req, res) {
       const p=taxaAcerto/100, q2=1-p, kelly=Math.max(0,Math.min((p*rrEst-q2)/rrEst*100,25));
 
       return {
-        ticker, tendencia,
+        ticker, tendencia_legado: tendencia,
         preco_atual: precoAtual,
         variacao_hoje: parseFloat(((precoAtual-(meta.chartPreviousClose||c[n-2]))/((meta.chartPreviousClose||c[n-2]))*100).toFixed(2)),
         confluencia: { score: confScore, direcao: confDirecao, pontos_alta: pontosAlta, pontos_baixa: pontosBaixa },
