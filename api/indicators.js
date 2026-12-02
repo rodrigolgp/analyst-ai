@@ -298,7 +298,7 @@ export default async function handler(req, res) {
 
     // ── CALCULOS ───────────────────────────────────────────────
     const rsi14=calcRSI(c,14),rsi9=calcRSI(c,9),rsi5=calcRSI(c,5);
-    const rsiPonderado=rsi5&&rsi9&&rsi14?parseFloat((rsi5*0.40+rsi9*0.35+rsi14*0.25).toFixed(2)):null;
+    const rsiPonderado=(rsi5!=null&&rsi9!=null&&rsi14!=null)?parseFloat((rsi5*0.40+rsi9*0.35+rsi14*0.25).toFixed(2)):null;
     const macd=calcMACD(c);
     const bollinger=calcBollinger(c);
     const atr=calcATR(h,l,c);
@@ -373,12 +373,12 @@ export default async function handler(req, res) {
       dias_historico:validData.length,tendencia,confluencia,
       candle_pattern:candle,smart_money:smartMoney,
       indicadores:{
-        rsi:{rsi5,rsi9,rsi14,rsi_ponderado:rsiPonderado,zona:rsiPonderado>70?"SOBRECOMPRADO":rsiPonderado<30?"SOBREVENDIDO":"NEUTRO"},
+        rsi:{rsi5,rsi9,rsi14,rsi_ponderado:rsiPonderado,zona:rsiPonderado==null?"INDISPONIVEL":rsiPonderado>70?"SOBRECOMPRADO":rsiPonderado<30?"SOBREVENDIDO":"NEUTRO"},
         macd,
         medias:{mm9,mm21,mm50,mm200,ema9,ema21,acimaMM50,acimaMM200},
         bollinger,atr,vwap,volume,
       },
-      suporte_resistencia:{suporte,resistencia,distResist,distSuport,rr_natural:rrNatural},
+      suporte_resistencia:{suporte,resistencia,distResist,distSuport}, // rr_natural removido do payload (Fase 1): R/R oficial vem do engine-core no front
       kelly_criterion:{kelly_completo:parseFloat(kelly.toFixed(2)),half_kelly:parseFloat((kelly/2).toFixed(2)),recomendado:parseFloat((kelly/2).toFixed(2)),explicacao:kelly/2<5?"NAO_OPERAR":kelly/2<10?"POSICAO_PEQUENA":kelly/2<15?"POSICAO_MEDIA":"POSICAO_GRANDE"},
       gestao_risco:{stop_sugerido:stopSugerido,alvo_sugerido:alvoSugerido,atr_pct:atr?parseFloat((atr/precoAtual*100).toFixed(2)):null,tamanho_posicao_recomendado:(kelly/2).toFixed(2)+"% do capital"},
       historico_recente:validData,
