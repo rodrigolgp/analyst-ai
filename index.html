@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.2.0';
+  const ENGINE_SCHEMA_VERSION = '1.3.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -522,25 +522,46 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (b !== null && Math.abs(b) >= 7) reasons.push('|return_2d| ' + b.toFixed(2) + '% >= 7%');
     return { triggered: reasons.length > 0, evaluable: !(a === null && b === null), reasons, return1d: a, return2d: b };
   }
+  const REL_WEIGHT = { LOW: 1, MEDIUM: 2, HIGH: 3, CRITICAL: 4 };
+  const EVENT_CATEGORIES = ['COMPANY', 'SECTOR_FUNDAMENTAL', 'INDEX', 'MACRO', 'REGULATORY', 'OTHER'], EVENT_CONFIDENCE = ['LOW', 'MEDIUM', 'HIGH'];
+  // agregacao ponderada por relevancia (LOW=1..CRITICAL=4). Evento CRITICAL de um sinal NAO e neutralizado por eventos menores do sinal oposto.
+  function aggregateEvents(evs) {
+    let sum = 0, den = 0, critNeg = false, critPos = false, hasPos = false, hasNeg = false, maxRel = null;
+    (evs || []).forEach(e => {
+      const w = REL_WEIGHT[e && e.relevance] || 0; if (!w || !e.impact) return;
+      const s = e.impact === 'POSITIVE' ? 1 : e.impact === 'NEGATIVE' ? -1 : 0;
+      sum += s * w; den += w; if (s > 0) hasPos = true; if (s < 0) hasNeg = true;
+      if (e.relevance === 'CRITICAL') { if (s < 0) critNeg = true; if (s > 0) critPos = true; }
+      if (maxRel === null || w > REL_WEIGHT[maxRel]) maxRel = e.relevance;
+    });
+    if (!den) return { netEventBias: null, impact: null, relevance: null };
+    const bias = Math.round(sum / den * 100) / 100;
+    let impact;
+    if (critNeg && !critPos) impact = 'NEGATIVE'; else if (critPos && !critNeg) impact = 'POSITIVE';
+    else if (bias >= 0.25) impact = 'POSITIVE'; else if (bias <= -0.25) impact = 'NEGATIVE'; else impact = (hasPos && hasNeg) ? 'MIXED' : 'NEUTRAL';
+    return { netEventBias: bias, impact, relevance: maxRel };
+  }
   // normaliza o retorno da investigacao. Gatilho acionado NUNCA termina em "sem catalisador" por falha/1a busca vazia.
+  // Eventos sao preservados INDIVIDUALMENTE (events[]); netEventBias/impact sao apenas o resumo ponderado.
   function normalizeEventResult(raw, trig) {
-    const out = { investigationRequired: !!(trig && trig.triggered), state: 'NOT_REQUIRED', impact: null, relevance: null, events: [], searchesRun: 0, reasons: (trig && trig.reasons) || [], notes: '' };
+    const out = { investigationRequired: !!(trig && trig.triggered), state: 'NOT_REQUIRED', impact: null, relevance: null, netEventBias: null, events: [], searchesRun: 0, reasons: (trig && trig.reasons) || [], notes: '' };
     if (!out.investigationRequired) return out;
     out.state = 'EVENT_UNCERTAIN';
     if (!raw || typeof raw !== 'object') { out.notes = 'investigacao nao retornou resultado valido'; return out; }
     out.searchesRun = num(raw.searchesRun) || 0;
-    const evs = (Array.isArray(raw.events) ? raw.events : []).map(e => ({
-      title: String((e && e.title) || '').trim(), date: String((e && e.date) || '').trim(), source_url: String((e && e.source_url) || '').trim(),
-      summary: String((e && e.summary) || '').trim(),
-      impact: EVENT_IMPACTS.includes(e && e.impact) ? e.impact : null, relevance: EVENT_RELEVANCE.includes(e && e.relevance) ? e.relevance : null,
-      directlyRelatedToBusinessModel: !!(e && e.directlyRelatedToBusinessModel) })).filter(e => e.title && /^https?:\/\//.test(e.source_url) && e.date);
+    const seen = {};
+    const evs = (Array.isArray(raw.events) ? raw.events : []).map(e => {
+      const url = String((e && (e.source_url || e.source)) || '').trim();
+      return { title: String((e && e.title) || '').trim(), date: String((e && e.date) || '').trim(), source_url: url, source: url,
+        summary: String((e && e.summary) || '').trim(),
+        impact: EVENT_IMPACTS.includes(e && e.impact) ? e.impact : null, relevance: EVENT_RELEVANCE.includes(e && e.relevance) ? e.relevance : null,
+        category: EVENT_CATEGORIES.includes(e && e.category) ? e.category : 'OTHER', confidence: EVENT_CONFIDENCE.includes(e && e.confidence) ? e.confidence : null,
+        directlyRelatedToBusinessModel: !!(e && e.directlyRelatedToBusinessModel) };
+    }).filter(e => { const k = e.title.toLowerCase() + '|' + e.date; if (!e.title || !/^https?:\/\//.test(e.source_url) || !e.date || seen[k]) return false; seen[k] = 1; return true; });
     out.events = evs;
     if (evs.length) {
       out.state = 'EVENT_FOUND';
-      const imps = [...new Set(evs.map(e => e.impact).filter(Boolean))];
-      out.impact = imps.length === 0 ? null : imps.length === 1 ? imps[0] : (imps.includes('POSITIVE') && imps.includes('NEGATIVE')) ? 'MIXED' : imps.includes('NEGATIVE') ? 'NEGATIVE' : imps.includes('POSITIVE') ? 'POSITIVE' : 'MIXED';
-      const rel = evs.map(e => EVENT_RELEVANCE.indexOf(e.relevance)).filter(i => i >= 0);
-      out.relevance = rel.length ? EVENT_RELEVANCE[Math.max.apply(null, rel)] : null;
+      const ag = aggregateEvents(evs); out.impact = ag.impact; out.relevance = ag.relevance; out.netEventBias = ag.netEventBias;
       if (!out.impact || !out.relevance) { out.notes = 'evento encontrado mas impacto/relevancia nao classificados'; }
     } else if (raw.state === 'EVENT_NOT_FOUND' && out.searchesRun >= 2) {
       out.state = 'EVENT_NOT_FOUND'; out.notes = 'nenhum evento verificavel apos ' + out.searchesRun + ' buscas';
@@ -554,7 +575,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (ev.state === 'EVENT_FOUND') {
       const strong = ev.relevance === 'HIGH' || ev.relevance === 'CRITICAL';
       const v = ev.impact === 'POSITIVE' ? 'COMPRA' : (ev.impact === 'NEGATIVE' && strong) ? 'VENDA' : 'AGUARDA';
-      return { v, r: 'EVENT_FOUND | impacto ' + (ev.impact || 'NAO CLASSIFICADO') + ' | relevancia ' + (ev.relevance || 'NAO CLASSIFICADA') + ' | ' + ev.events.map(e => e.title + ' (' + e.date + ')').slice(0, 3).join('; ') };
+      const list = ev.events.slice(0, 6).map(e => '[' + e.category + '] ' + e.title + ' (' + e.date + ') ' + (e.impact || 'n/d') + '/' + (e.relevance || 'n/d')).join(' ; ');
+      return { v, r: 'EVENT_FOUND | resumo ponderado: ' + (ev.impact || 'NAO CLASSIFICADO') + ' (netEventBias ' + (ev.netEventBias === null ? 'n/d' : ev.netEventBias) + ', relevancia max ' + (ev.relevance || 'n/d') + ') | eventos: ' + list };
     }
     if (ev.state === 'EVENT_NOT_FOUND') return { v: 'AGUARDA', r: 'EVENT_NOT_FOUND | movimento atipico (' + ev.reasons.join('; ') + ') sem evento verificavel apos ' + ev.searchesRun + ' buscas. Causa desconhecida: tratar como risco, nao como ausencia de catalisador.' };
     return { v: 'AGUARDA', r: 'EVENT_UNCERTAIN | movimento atipico (' + ev.reasons.join('; ') + ') com investigacao inconclusiva' + (ev.notes ? ' (' + ev.notes + ')' : '') + '. Causa desconhecida.' };
@@ -566,8 +588,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 
   // ---------- fundamentos ----------
   const FUND_MODELS = {
-    DEFAULT: { label: 'Padrao', groups: [['pl', 'ev_ebitda'], ['roe', 'roic'], ['margem_liquida', 'margem_ebitda'], ['divida_pl', 'divida_liquida_ebitda'], ['crescimento_receita', 'crescimento_receita_yoy']] },
-    LOCADORA: { label: 'Locadora de veiculos/frota', groups: [['ebitda', 'margem_ebitda'], ['roic', 'roe'], ['divida_liquida_ebitda', 'divida_pl'], ['lucro_liquido', 'margem_liquida'], ['receita_liquida', 'crescimento_receita', 'crescimento_receita_yoy'], ['ev_ebitda', 'pl', 'pvp']] }
+    DEFAULT: { label: 'Padrao', groups: [['pl', 'pe', 'ev_ebitda', 'evEbitda'], ['roe', 'roic'], ['margem_liquida', 'margem_ebitda', 'marginNetConsolidated', 'marginEbitdaConsolidated', 'marginNetUnspecified', 'marginEbitdaUnspecified'], ['divida_pl', 'debtToEquity', 'divida_liquida_ebitda', 'netDebtEbitda'], ['crescimento_receita', 'crescimento_receita_yoy', 'revenueGrowth', 'revenueGrowthYoy']] },
+    LOCADORA: { label: 'Locadora de veiculos/frota', groups: [['ebitda', 'margem_ebitda', 'marginEbitdaConsolidated', 'marginEbitdaUnspecified'], ['roic', 'roe'], ['divida_liquida_ebitda', 'netDebtEbitda', 'divida_pl', 'debtToEquity'], ['lucro_liquido', 'netIncome', 'margem_liquida', 'marginNetConsolidated', 'marginNetUnspecified'], ['receita_liquida', 'revenue', 'crescimento_receita', 'crescimento_receita_yoy', 'revenueGrowth', 'revenueGrowthYoy'], ['ev_ebitda', 'evEbitda', 'pl', 'pe', 'pvp', 'pb']] }
   };
   const LOCADORAS = ['MOVI3', 'RENT3', 'LCAM3', 'VAMO3'];
   function fundamentalModelFor(o) {
@@ -575,13 +597,16 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return (LOCADORAS.includes(t) || /rental|leasing|locac|aluguel/.test(txt)) ? 'LOCADORA' : 'DEFAULT';
   }
   // cobertura por GRUPOS do modelo (DY e ROA nao sao exigidos). COMPLETE >=80%, PARTIAL >=50%, senao INSUFFICIENT (limiares provisorios)
-  function fundamentalCoverage(fun, model) {
+  // Com `fields` (metadata v1.3) tambem calcula cobertura PONDERADA pela verificacao: primario=1,0 / secundario nao verificado=0,4.
+  function fundamentalCoverage(fun, model, fields) {
     const m = FUND_MODELS[model] || FUND_MODELS.DEFAULT, f = fun || {};
-    const missing = [], have = [];
-    m.groups.forEach(g => (g.some(k => num(f[k]) !== null) ? have : missing).push(g.join('|')));
-    const pct = Math.round(have.length / m.groups.length * 100);
+    const q = (k) => { if (!fields) return 1; if (fields[k]) return STATUS_WEIGHT[fields[k].status] || 0; for (const ck in LEGACY_ALIASES) if (LEGACY_ALIASES[ck].indexOf(k) >= 0 && fields[ck]) return STATUS_WEIGHT[fields[ck].status] || 0; return 0; };
+    const missing = [], have = []; let wsum = 0, primaryGroups = 0;
+    m.groups.forEach(g => { const ks = g.filter(k => num(f[k]) !== null); if (ks.length) { have.push(g.join('|')); const w = Math.max.apply(null, ks.map(q)); wsum += w; if (w >= 1) primaryGroups++; } else missing.push(g.join('|')); });
+    const pct = Math.round(have.length / m.groups.length * 100), wpct = Math.round(wsum / m.groups.length * 100);
     const status = pct >= 80 ? 'COMPLETE' : pct >= 50 ? 'PARTIAL' : 'INSUFFICIENT';
-    return { model, status, coveragePct: pct, groupsAvailable: have, groupsMissing: missing, scoreAllowed: status !== 'INSUFFICIENT' };
+    const dataQuality = !have.length ? 'NONE' : primaryGroups === have.length ? 'VERIFIED_PRIMARY' : primaryGroups === 0 ? 'SECONDARY_UNVERIFIED' : 'MIXED';
+    return { model, status, coveragePct: pct, weightedCoveragePct: wpct, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed: status !== 'INSUFFICIENT' && (!fields || wpct >= 35) };
   }
   // score fundamental so existe com cobertura suficiente; ausencia NUNCA vira 50
   function fundamentalScoreOrNull(fun, model, scorer) {
@@ -597,6 +622,119 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (fb && typeof fb === 'object') FUND_FIELDS.forEach(k => { if (num(out[k]) === null && num(fb[k]) !== null) { out[k] = num(fb[k]); origins[k] = 'WEB_SEARCH'; } });
     if (Object.keys(origins).length) { out.fonte_fallback = (fb && fb.fonte_url) || null; out.periodo_fallback = (fb && fb.periodo) || null; }
     return { data: out, origins };
+  }
+
+
+  // ---------- fundamentos v1.3: metadata por campo, fonte primaria, identidades ----------
+  const PRIMARY_TYPES = ['CVM', 'RI', 'B3'];
+  const STATUS_WEIGHT = { VERIFIED_PRIMARY: 1, DERIVED_FROM_PRIMARY: 1, SECONDARY_UNVERIFIED: 0.4, DERIVED_UNVERIFIED: 0.4 };
+  const LEGACY_ALIASES = { revenue: ['receita_liquida'], netIncome: ['lucro_liquido'], marginNetConsolidated: ['margem_liquida'], marginEbitdaConsolidated: ['margem_ebitda'], netDebt: ['divida_liquida'], netDebtEbitda: ['divida_liquida_ebitda'],
+    revenueGrowthYoy: ['crescimento_receita_yoy'], freeCashFlow: ['fluxo_caixa'], evEbitda: ['ev_ebitda'], pe: ['pl'], pb: ['pvp'], debtToEquity: ['divida_pl'], revenueGrowth: ['crescimento_receita'], dividendYield: ['dy'] };
+  // campo -> unidade padrao (dinheiro em R$ milhoes)
+  const FUND_CANON = { revenue: 'R$ mi', ebitda: 'R$ mi', ebit: 'R$ mi', netIncome: 'R$ mi', netDebt: 'R$ mi', freeCashFlow: 'R$ mi',
+    marginNetConsolidated: '%', marginNetRental: '%', marginEbitdaConsolidated: '%', marginEbitdaRental: '%', marginNetUnspecified: '%', marginEbitdaUnspecified: '%',
+    roic: '%', roe: '%', roa: '%', revenueGrowthYoy: '%', revenueGrowth: '%', earningsGrowth: '%', dividendYield: '%', netDebtEbitda: 'x', evEbitda: 'x', pe: 'x', pb: 'x', debtToEquity: 'x' };
+  const LEGACY_API_MAP = { pl: 'pe', pvp: 'pb', ev_ebitda: 'evEbitda', roe: 'roe', roa: 'roa', margem_liquida: 'marginNetUnspecified', margem_ebitda: 'marginEbitdaUnspecified', dy: 'dividendYield', divida_pl: 'debtToEquity', crescimento_receita: 'revenueGrowth', crescimento_lucro: 'earningsGrowth' };
+  // origem: URL de CVM/B3/RI => primaria (heuristica por host); qualquer outra => WEB_SECONDARY. A alegacao do LLM NAO promove fonte.
+  function classifySourceType(url) {
+    const m = String(url || '').toLowerCase().match(/^https?:\/\/([^\/?#:]+)/); if (!m) return 'UNKNOWN';
+    const h = m[1];
+    if (/(^|\.)cvm\.gov\.br$/.test(h)) return 'CVM';
+    if (/(^|\.)b3\.com\.br$/.test(h)) return 'B3';
+    if (/^(www\.)?(ri|ir|investidores|investor|investors)\./.test(h) || /(^|\.)mziq\.com$/.test(h)) return 'RI';
+    return 'WEB_SECONDARY';
+  }
+  // um fundamento com metadata. VERIFIED_PRIMARY exige fonte primaria + origem (source) + periodo.
+  function fundField(value, o) {
+    o = o || {}; const v = num(value), st = o.sourceType || 'UNKNOWN', period = o.period ? String(o.period) : null, source = o.source ? String(o.source) : null;
+    const status = v === null ? 'MISSING' : (PRIMARY_TYPES.indexOf(st) >= 0 && period && source) ? 'VERIFIED_PRIMARY' : 'SECONDARY_UNVERIFIED';
+    return { value: v, unit: o.unit || null, period, source, sourceType: st, verified: status === 'VERIFIED_PRIMARY', status };
+  }
+  function fundFromLegacyApi(fun) {
+    const out = {}; if (!fun) return out;
+    Object.keys(LEGACY_API_MAP).forEach(k => { if (num(fun[k]) !== null) { const ck = LEGACY_API_MAP[k]; out[ck] = fundField(fun[k], { unit: FUND_CANON[ck], period: null, source: fun.fonte || 'API', sourceType: 'API' }); } });
+    return out;
+  }
+  // raw.fields = { nome: { value, unit, period, source_url } }
+  function fundFromWeb(raw) {
+    const out = {}, f = raw && raw.fields; if (!f || typeof f !== 'object') return out;
+    Object.keys(FUND_CANON).forEach(k => { const x = f[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url); out[k] = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_SECONDARY' : st }); });
+    return out;
+  }
+  const usableField = (f) => !!f && f.value !== null && (STATUS_WEIGHT[f.status] || 0) > 0;
+  const fundClose = (a, b) => Math.abs(a - b) <= Math.max(0.05 * Math.max(Math.abs(a), Math.abs(b)), 0.3);
+  // sets em ordem de prioridade (ex.: [primarias, web, api]). Primaria vence sempre (PRIMARY_SOURCE_WINS); secundarias em conflito sao EXCLUIDAS.
+  function resolveFundamentals(sets) {
+    const out = {}, conflicts = [], errors = [], names = {};
+    (sets || []).forEach(s => Object.keys(s || {}).forEach(k => { names[k] = 1; }));
+    Object.keys(names).forEach(k => {
+      const cands = sets.map(s => s && s[k]).filter(f => f && f.value !== null);
+      if (!cands.length) return;
+      const prim = cands.filter(f => f.status === 'VERIFIED_PRIMARY');
+      if (prim.length) {
+        const ch = prim[0]; out[k] = ch;
+        cands.forEach(o => { if (o !== ch && !fundClose(ch.value, o.value)) conflicts.push({ field: k, primaryValue: ch.value, primarySource: ch.sourceType, primaryPeriod: ch.period, rejectedValue: o.value, rejectedSource: o.sourceType, rejectedPeriod: o.period, resolution: o.status === 'VERIFIED_PRIMARY' ? 'PRIMARY_VS_PRIMARY_FIRST_KEPT' : 'PRIMARY_SOURCE_WINS' }); });
+      } else {
+        const first = cands[0];
+        if (cands.some(o => !fundClose(first.value, o.value))) {
+          conflicts.push({ field: k, values: cands.map(o => ({ value: o.value, source: o.sourceType })), resolution: 'SECONDARY_CONFLICT_EXCLUDED' });
+          out[k] = Object.assign({}, first, { value: null, status: 'CONFLICT' });
+        } else out[k] = first;
+      }
+    });
+    // identidades: lucro/receita ~ margem liquida; EBITDA/receita ~ margem EBITDA (so mesmo periodo; margem 'Rental' tem outro denominador e nao e validada aqui)
+    const rev = out.revenue;
+    [['marginNetConsolidated', 'marginNetUnspecified', 'netIncome'], ['marginEbitdaConsolidated', 'marginEbitdaUnspecified', 'ebitda']].forEach(tr => {
+      const cons = tr[0], unspec = tr[1], nk = tr[2], nm = out[nk];
+      if (!usableField(nm) || !usableField(rev) || rev.value <= 0) return;
+      if (nm.period && rev.period && nm.period !== rev.period) { errors.push({ code: 'FUNDAMENTAL_INTEGRITY_ERROR', field: nk, detail: 'PERIOD_MISMATCH ' + nm.period + ' vs ' + rev.period }); return; }
+      const comp = nm.value / rev.value * 100, tol = Math.max(0.5, Math.abs(comp) * 0.1);
+      [cons, unspec].forEach(mk => { const m = out[mk]; if (usableField(m) && Math.abs(m.value - comp) > tol) { errors.push({ code: 'FUNDAMENTAL_INTEGRITY_ERROR', field: mk, reported: m.value, computed: Math.round(comp * 100) / 100, numerator: nk, reportedSource: m.sourceType }); out[mk] = Object.assign({}, m, { value: null, status: 'INTEGRITY_ERROR' }); } });
+      const fromPrimary = nm.status === 'VERIFIED_PRIMARY' && rev.status === 'VERIFIED_PRIMARY';
+      if (fromPrimary) { // numerador e receita primarios: a margem derivada deles vence qualquer margem externa (mesmo coerente)
+        out[cons] = { value: Math.round(comp * 100) / 100, unit: '%', period: rev.period, source: 'DERIVED: ' + nk + ' / revenue', sourceType: 'DERIVED', verified: true, status: 'DERIVED_FROM_PRIMARY' }; delete out[unspec];
+      } else if (!usableField(out[cons])) {
+        if (usableField(out[unspec])) { out[cons] = out[unspec]; delete out[unspec]; } // validada contra a identidade => denominador = receita liquida consolidada
+        else { const fromPrim = nm.status === 'VERIFIED_PRIMARY' && rev.status === 'VERIFIED_PRIMARY'; out[cons] = { value: Math.round(comp * 100) / 100, unit: '%', period: rev.period, source: 'DERIVED: ' + nk + ' / revenue', sourceType: 'DERIVED', verified: fromPrim, status: fromPrim ? 'DERIVED_FROM_PRIMARY' : 'DERIVED_UNVERIFIED' }; }
+      }
+    });
+    const flat = {};
+    Object.keys(out).forEach(k => { const f = out[k]; if (usableField(f)) { flat[k] = f.value; (LEGACY_ALIASES[k] || []).forEach(a => { if (flat[a] === undefined) flat[a] = f.value; }); } });
+    return { fields: out, conflicts, errors, flat };
+  }
+  // score deterministico ponderado pela verificacao (primario 1,0 / secundario 0,4). Limiares PROVISORIOS. null sem componentes.
+  function scoreFundamentals(fields, model) {
+    const f = fields || {}, comps = [];
+    const add = (k, fn) => { const x = f[k]; if (usableField(x)) comps.push({ field: k, score: fn(x.value), weight: STATUS_WEIGHT[x.status] }); };
+    add('roic', v => v >= 15 ? 80 : v >= 10 ? 60 : v >= 6 ? 40 : 25);
+    add('roe', v => v >= 15 ? 75 : v >= 10 ? 60 : v >= 6 ? 40 : 25);
+    add('netDebtEbitda', v => v <= 2 ? 80 : v <= 3 ? 65 : v <= 4 ? 45 : 25);
+    if (!usableField(f.netDebtEbitda)) add('debtToEquity', v => v <= 1 ? 75 : v <= 2 ? 55 : 30);
+    add('marginNetConsolidated', v => v >= 8 ? 70 : v >= 4 ? 55 : v >= 2 ? 40 : 25);
+    add('marginEbitdaConsolidated', v => model === 'LOCADORA' ? (v >= 40 ? 70 : v >= 30 ? 55 : 40) : (v >= 25 ? 65 : v >= 12 ? 55 : 40));
+    add('revenueGrowthYoy', v => v >= 15 ? 75 : v >= 5 ? 60 : v >= 0 ? 45 : 30);
+    if (!comps.length) return { score: null, components: [] };
+    const w = comps.reduce((a, x) => a + x.weight, 0);
+    return { score: Math.round(comps.reduce((a, x) => a + x.score * x.weight, 0) / w), components: comps };
+  }
+  // geografia: operacao x financiamento x receita no exterior sao CAMPOS SEPARADOS; receita externa nunca e inferida de divida externa
+  function classifyGeography(o) {
+    o = o || {}; const pres = String(o.operationalPresence || '').trim();
+    const og = !pres ? 'UNKNOWN' : /^(brazil|brasil|domestic|dom[eé]stic[ao]|nacional)$/i.test(pres) ? 'DOMESTIC' : /global|international|internacional|multinacion|multinational|mixed|misto/i.test(pres) ? 'INTERNATIONAL_OR_MIXED' : 'UNKNOWN';
+    const debt = o.internationalDebt === true ? true : o.internationalDebt === false ? false : null;
+    const fp = num(o.foreignRevenuePct), ev = !!(o.foreignRevenueEvidence && /^https?:\/\//.test(String(o.foreignRevenueEvidence)));
+    const fr = (fp !== null && ev) ? (fp > 0 ? 'EVIDENCED' : 'NONE_EVIDENCED') : 'UNKNOWN';
+    let text;
+    if (fr === 'EVIDENCED') text = 'empresa com receita internacional evidenciada (' + fp + '% da receita).';
+    else if (og === 'DOMESTIC') text = 'empresa com operação predominantemente doméstica' + (debt === true ? ' e exposição financeira internacional.' : debt === false ? '.' : '; exposição financeira internacional não verificada.');
+    else text = 'geografia operacional não verificada; não afirmar operações globais nem receitas em múltiplas moedas.';
+    return { operationalGeography: og, foreignCurrencyDebtExposure: debt, foreignRevenueExposure: fr, foreignRevenuePct: fr === 'EVIDENCED' ? fp : null, text };
+  }
+  const MACRO_MODELS = { LOCADORA: ['Selic', 'curva DI', 'custo da divida', 'preco de veiculos novos', 'preco de veiculos usados', 'depreciacao da frota', 'credito', 'demanda por locacao', 'valor residual dos seminovos'] };
+  function macroPlan(model, geo) {
+    const pr = MACRO_MODELS[model] || null, dollar = !!(geo && geo.foreignCurrencyDebtExposure === true);
+    const dollarRule = dollar ? 'DOLAR: relevante SOMENTE pela exposicao financeira comprovada (divida em moeda estrangeira), nao por operacao global.' : 'DOLAR: sem exposicao financeira em moeda estrangeira comprovada; nao tratar o cambio como fator central e nao alegar operacao global.';
+    return { model, priorities: pr, dollarRelevant: dollar, dollarRule, text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. ' + dollarRule : '' };
   }
 
   // ---------- estruturas por horizonte (compatibilidade dos testes da primeira rodada) ----------
@@ -801,8 +939,16 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     lvl('Alvo', /\balvo(?:\s+de\s+\d+\s*d(?:ias?)?)?\s*(?:de|em|:|=|a)?\s*(?:R\$)?\s*(\d+[.,]\d+)/gi, [g.target15d, g.target30d], 0.02);
     lvl('Upside', /\bupside(?:\s+de|\s*:|\s*=)?\s*([+-]?\d+(?:[.,]\d+)?)\s*%/gi, [g.upside15dPct, g.upside30dPct], PCT_TOL + 0.05);
     lvl('Downside', /\bdownside(?:\s+de|\s*:|\s*=)?\s*([+-]?\d+(?:[.,]\d+)?)\s*%/gi, [g.downsidePct], PCT_TOL + 0.05);
+    const F = g.fundamentalsOfficial; // v1.3: numeros de fundamentos citados no texto devem bater com os oficiais (fonte primaria vence)
+    if (F) {
+      lvl('ROE', /\broe(?:\s+ltm)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.roe], 0.6);
+      lvl('ROIC', /\broic(?:\s+ltm)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.roic], 0.6);
+      lvl('Margem liquida', /margem\s+l[ií]quida(?:\s+consolidada)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.marginNetConsolidated, F.marginNetRental], 0.6);
+      lvl('Margem EBITDA', /margem\s+ebitda(?:\s+consolidada)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.marginEbitdaConsolidated, F.marginEbitdaRental], 0.6);
+    }
     if (/instituciona\w*\s+(?:est[aá]\s+)?(?:comprand|acumulan)|smart\s*money\s+(?:est[aá]\s+)?(?:comprand|acumulan)|grandes?\s+players?\s+(?:est[aá]\s+)?comprand/i.test(t)) out.push({ severity: 'WARN', issue: 'Afirmacao de fluxo institucional nao comprovada pelos dados disponiveis' });
     if (/red\s*flag[^.!?]{0,80}(?:volume|liquidez)|(?:volume|liquidez)[^.!?]{0,80}red\s*flag/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume nao e veto: "red flag" para volume e proibido (fator de confirmacao)' });
+    if (/opera[cç][õo]es?\s+globais|opera[cç][aã]o\s+global|presen[cç]a\s+global|receitas?\s+em\s+m[uú]ltiplas\s+moedas/i.test(t) && !(g.geography && g.geography.foreignRevenueExposure === 'EVIDENCED')) out.push({ severity: 'BLOCK', issue: 'Afirmacao de operacao global/receita em multiplas moedas sem evidencia de receita no exterior' });
     if (g.trendRegime && g.trendRegime !== 'UNKNOWN' && g.trendRegime !== 'MIXED' && /tend[eê]ncia\s+(?:de\s+)?(?:curto\s+prazo\s+)?lateral/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz tendencia lateral mas trend_regime=' + g.trendRegime });
     return { ok: out.filter(x => x.severity === 'BLOCK').length === 0, issues: out };
   }
@@ -870,7 +1016,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -971,21 +1117,22 @@ let quotesRadar = {}; // debug: cotacoes do radar, acessivel no console
 let quaseAprovadosTravas = [];
 let ibovHistRecenteGlobal = null; // debug: historico ibovespa para calcForcaRelativa
 
-function buildFundamentalsContext(fun, cov, model) {
-  if (!fun) return "\nFUNDAMENTOS: DADOS INDISPONIVEIS (cobertura 0%). NAO atribua score; v='AGUARDA'.\n";
-  const items = [], org = fun._origens || {}, o = k => org[k] ? " [WEB_SEARCH, nao verificado]" : "";
-  const add = (k, label, suf, cls) => { if (fun[k] !== null && fun[k] !== undefined) items.push(label+"="+fun[k]+(suf||"")+(cls?cls(fun[k]):"")+o(k)); };
-  add("pl","P/L",""); add("pvp","P/VP",""); add("ev_ebitda","EV/EBITDA","x");
-  add("roe","ROE","%",v=>v>15?" (BOM)":v>8?" (OK)":" (FRACO)"); add("roic","ROIC","%"); add("roa","ROA","%");
-  add("receita_liquida","Receita liquida",""); add("ebitda","EBITDA",""); add("lucro_liquido","Lucro liquido","");
-  add("margem_liquida","Mrg.Liq","%"); add("margem_ebitda","Mrg.EBITDA","%");
-  add("divida_liquida","Divida liquida",""); add("divida_liquida_ebitda","DL/EBITDA","x",v=>v>3.5?" (ALTA)":v>2.5?" (MODERADA)":" (CONFORTAVEL)");
-  add("divida_pl","Div/PL","",v=>v>2?" (ALTO)":v>1?" (MODERADO)":" (BAIXO)");
-  add("crescimento_receita","Cresc.Rec","%"); add("crescimento_receita_yoy","Cresc.Rec YoY","%"); add("fluxo_caixa","Fluxo de caixa",""); add("dy","DY","%");
-  if (fun.setor) items.push("Setor="+fun.setor);
-  const hdr = cov ? "MODELO="+(model||cov.model)+" | COBERTURA="+cov.status+" ("+cov.coveragePct+"%)"+(cov.groupsMissing.length?" | GRUPOS AUSENTES: "+cov.groupsMissing.join(", "):"")+"\n" : "";
-  if (!items.length && !hdr) return "";
-  return "\n--- DADOS FUNDAMENTALISTAS ("+(fun.fonte||"?")+(fun.fonte_fallback?" + fallback "+fun.fonte_fallback:"")+") ---\n"+hdr+items.join(" | ")+"\n";
+const FUND_LABELS = { revenue:"Receita liquida", ebitda:"EBITDA", ebit:"EBIT", netIncome:"Lucro liquido", netDebt:"Divida liquida", freeCashFlow:"Fluxo de caixa",
+  marginNetConsolidated:"Margem liquida CONSOLIDADA", marginNetRental:"Margem liquida RENTAL", marginEbitdaConsolidated:"Margem EBITDA CONSOLIDADA", marginEbitdaRental:"Margem EBITDA RENTAL",
+  marginNetUnspecified:"Margem liquida (denominador NAO especificado)", marginEbitdaUnspecified:"Margem EBITDA (denominador NAO especificado)",
+  roic:"ROIC", roe:"ROE", roa:"ROA", revenueGrowthYoy:"Cresc. receita YoY", revenueGrowth:"Cresc. receita (periodo n/d)", earningsGrowth:"Cresc. lucro (periodo n/d)", dividendYield:"DY",
+  netDebtEbitda:"Divida liquida/EBITDA", evEbitda:"EV/EBITDA", pe:"P/L", pb:"P/VP", debtToEquity:"Div/PL" };
+// res = resultado de AtlasCore.resolveFundamentals (cada campo com valor, unidade, periodo, fonte, tipo e status de verificacao)
+function buildFundamentalsContext(res, cov, model, extra) {
+  if (!res || !res.fields || !Object.keys(res.fields).length) return "\nFUNDAMENTOS: DADOS INDISPONIVEIS (cobertura 0%). NAO atribua score; v='AGUARDA'.\n";
+  const lines = [];
+  Object.keys(FUND_LABELS).forEach(k => { const f = res.fields[k]; if (!f || f.value === null || f.status === "CONFLICT" || f.status === "INTEGRITY_ERROR") return;
+    lines.push(FUND_LABELS[k]+"="+f.value+(f.unit&&f.unit!=="x"?" "+f.unit:f.unit==="x"?"x":"")+" ["+(f.period||"periodo n/d")+" | "+f.sourceType+" | "+f.status+"]"); });
+  const hdr = cov ? "MODELO="+(model||cov.model)+" | COBERTURA="+cov.status+" ("+cov.coveragePct+"%, ponderada "+cov.weightedCoveragePct+"%) | QUALIDADE="+cov.dataQuality+(cov.groupsMissing.length?" | GRUPOS AUSENTES: "+cov.groupsMissing.join(", "):"")+"\n" : "";
+  const conf = (res.conflicts||[]).map(x => "- CONFLITO "+x.field+": "+(x.resolution==="SECONDARY_CONFLICT_EXCLUDED" ? "fontes secundarias divergentes -> campo EXCLUIDO (sem fonte primaria)" : "valor de fonte "+x.rejectedSource+" divergia da fonte primaria "+x.primarySource+" ("+x.primaryPeriod+") -> "+x.resolution+" (valor divergente descartado)")).join("\n");
+  const errs = (res.errors||[]).map(e => "- FUNDAMENTAL_INTEGRITY_ERROR "+e.field+": "+(e.detail || ("valor externo incompativel com "+e.numerator+"/receita liquida - DESCARTADO; use a margem calculada acima"))).join("\n");
+  return "\n--- DADOS FUNDAMENTALISTAS (validados; fonte primaria RI/CVM/B3 vence) ---\n"+hdr+(extra||"")+lines.join("\n")+"\n"+(conf?conf+"\n":"")+(errs?errs+"\n":"")
+    + "REGRAS: use SOMENTE estes valores; nao cite valores descartados/em conflito; margens de denominadores distintos (consolidada x rental) NUNCA se misturam; nao misture periodos.\n";
 }
 
 function destroyCharts() {
@@ -2375,7 +2522,7 @@ INTERPRETACAO DO SMART MONEY:
 INTERPRETACAO CAMBIAL (obrigatoria):
 - Dolar em alta ou queda NAO implica automaticamente beneficio ou prejuizo para exportadoras
 - Impacto cambial depende de: exposicao cambial da empresa, politica de hedge, custos em reais vs receitas em USD, composicao de receitas por moeda
-- Empresas como WEG tem operacoes globais com custos e receitas em multiplas moedas - impacto cambial e complexo e nao linear
+- So afirme operacao global ou receita em multiplas moedas se o bloco GEOGRAFIA indicar foreignRevenueExposure=EVIDENCED. Divida em moeda estrangeira e EXPOSICAO FINANCEIRA, nao prova de operacao ou receita internacional; nunca infira uma a partir da outra
 - Sempre qualificar o impacto cambial com "potencialmente" e recomendar analise da exposicao especifica
 
 ESCALA DE PRIORIDADE POR UPSIDE:
@@ -2591,9 +2738,10 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
       : "PRECO: nao disponivel";
   const avisoH = foraDoPregao ? "\nFORA DO PREGAO: use dados historicos. NAO reprove volume zerado." : "";
   const indCtx = indicators ? buildIndicatorsContext(indicators, geo) : "";
-  const funCtx = buildFundamentalsContext(fundamentals, fctx && fctx.cov, fctx && fctx.model);
+  const funCtx = buildFundamentalsContext(fundamentals, fctx && fctx.cov, fctx && fctx.model, fctx && fctx.extraFun);
   const ibovCtxAnalise = ibovCache ? buildIbovContext(ibovCache) : "";
-  const usdCtxAnalise = usdCache ? buildUSDContext(usdCache) : "";
+  const semUsd = !!(fctx && fctx.macro && fctx.macro.priorities && !fctx.macro.dollarRelevant); // locadora sem divida em moeda estrangeira comprovada: dolar nao e fator central
+  const usdCtxAnalise = (usdCache && !semUsd) ? buildUSDContext(usdCache) : "";
   // Valores oficiais deterministicos (unica fonte numerica). O LLM interpreta; nao calcula.
   const regraAlvo = AtlasCore.officialBlock(geo)
     + "\nREGRAS NUMERICAS (OBRIGATORIAS):\n"
@@ -2607,8 +2755,8 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
     + "- TECNICO: indicadores tecnicos (tendencia, medias, RSI, MACD, Bollinger, volume)\n"
     + "- PRICE ACTION: padroes de preco, VWAP, Smart Money (com ressalva de ser indireto), candles\n"
     + "- FUNDAMENTOS: avalie conforme o MODELO e a COBERTURA informados no bloco de dados. NAO exija P/L, DY ou ROA de toda empresa (para LOCADORA priorize DL/EBITDA, ROIC, EBITDA, margens, crescimento, fluxo de caixa; DY ausente NAO e dado incompleto). Se COBERTURA=INSUFFICIENT: v='AGUARDA' e r='Fundamentos insuficientes - score nao calculado'. PROIBIDO atribuir score/nota 50 por falta de dados. Dados marcados WEB_SEARCH sao nao verificados.\n"
-    + "- MACRO: contexto macro (juros, cambio, Ibovespa, setor)\n"
-    + "- NOTICIAS: EXCLUSIVAMENTE fatos externos reais - resultados, dividendos, guidance, aquisicoes, mudanca de CEO, regulacao, rating. Use o bloco EVENT_INVESTIGATION quando existir (resultado oficial da investigacao; nao o contradiga). SOMENTE se NAO houve gatilho de movimento atipico E nada foi encontrado: v='SEM_CATALISADOR'. Com gatilho acionado, SEM_CATALISADOR e PROIBIDO. PROIBIDO usar RSI, MFI, Smart Money, MACD ou qualquer indicador tecnico neste campo.\n"
+    + "- MACRO: "+(fctx && fctx.macro && fctx.macro.priorities ? "use a lista de MACRO SETORIAL (prioridade: "+fctx.macro.priorities.join(", ")+"). "+fctx.macro.dollarRule : "contexto macro (juros, cambio, Ibovespa, setor)")+"\n"
+    + "- NOTICIAS: EXCLUSIVAMENTE fatos externos reais - resultados, dividendos, guidance, aquisicoes, mudanca de CEO, regulacao, rating. Use o bloco EVENT_INVESTIGATION quando existir (resultado oficial; nao o contradiga): cite os eventos INDIVIDUALMENTE com categoria, sem funde-los em um unico evento misto. SOMENTE se NAO houve gatilho de movimento atipico E nada foi encontrado: v='SEM_CATALISADOR'. Com gatilho acionado, SEM_CATALISADOR e PROIBIDO. PROIBIDO usar RSI, MFI, Smart Money, MACD ou qualquer indicador tecnico neste campo.\n"
     + "\nCAMPOS DO JSON:\n- prev[].d: numero de dias | prev[].c: confianca (0-100). NAO preencha prev[].a nem prev[].u (preenchidos pelo sistema).\n\nRetorne APENAS JSON:\n{\"ticker\":\""+ticker+"\",\"nome\":\"\",\"setor\":\"\",\"mercado\":\"\",\"preco\":\"\",\"variacao_hoje\":\"\",\"sinal\":\"COMPRA\",\"forca\":8,\"score\":75,\"confianca\":78,\"prazo_recomendado\":15,\"prev\":[{\"d\":7,\"c\":70},{\"d\":15,\"c\":62},{\"d\":30,\"c\":54}],\"sis\":{\"tec\":{\"v\":\"COMPRA\",\"s\":78,\"r\":\"\"},\"pa\":{\"v\":\"COMPRA\",\"s\":72,\"r\":\"\"},\"fun\":{\"v\":\"COMPRA\",\"s\":80,\"r\":\"\"},\"mac\":{\"v\":\"COMPRA\",\"s\":65,\"r\":\"\"},\"not\":{\"v\":\"COMPRA\",\"s\":70,\"r\":\"\"}},\"trav\":{\"rr\":true,\"vol\":true,\"rsi\":true,\"idx\":true,\"evt\":true,\"conc\":true,\"atr\":true},\"tec\":{\"tend\":\"\",\"rsi\":\"\",\"macd\":\"\",\"mm\":\"\",\"bol\":\"\",\"volume\":\"\",\"sup\":\"\",\"res\":\"\",\"candle\":\"\"},\"fun\":{\"pl\":\"\",\"roe\":\"\",\"mg\":\"\",\"dy\":\"\"},\"cen\":{\"oti\":{\"d\":\"\",\"p\":30},\"bas\":{\"d\":\"\",\"p\":50},\"pes\":{\"d\":\"\",\"p\":20}},\"cat\":[],\"ris\":[],\"ok\":true,\"just\":\"\",\"res\":\"\"}";
 }
 
@@ -2936,24 +3084,34 @@ async function analyze(tickerOverride) {
     if (mp) quote = { price:mp, change:quote&&quote.change||"0.00", high:quote&&quote.high||mp, low:quote&&quote.low||mp, volume:quote&&quote.volume||0, prevClose:quote&&quote.prevClose||mp, market:quote&&quote.market||(ticker.match(/^[A-Z]{4}[0-9]{1,2}$/)?"B3":"NYSE/NASDAQ"), currency:quote&&quote.currency||(ticker.match(/^[A-Z]{4}[0-9]{1,2}$/)?"R$":"US$"), name:quote&&quote.name||ticker, source:"Manual" };
     // Geometria canonica: UNICA fonte de preco/stop/alvos/R-R/medias para tela, prompt, travas e posicao
     const geometry = AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators, asOf: quote?.time });
-    // v1.2: investigacao de evento (gatilho |1d|>=4% ou |2d|>=7%) e cobertura/fallback fundamental, antes do LLM
+    // v1.3: eventos + fundamentos validados contra fonte primaria + geografia + macro setorial, antes do LLM
     const todayISO = new Date().toISOString().slice(0, 10);
     const rets = AtlasCore.returnsFromBars(indicators?.historico_recente, quote?.price, todayISO);
     const trig = AtlasCore.eventTrigger(rets.return1d, rets.return2d);
     const fmodel = AtlasCore.fundamentalModelFor({ ticker, setor: fundamentals?.setor, industria: fundamentals?.industria });
-    let fund = fundamentals ? Object.assign({}, fundamentals) : {};
-    let fcov = AtlasCore.fundamentalCoverage(fund, fmodel);
     const [evRaw, fb] = await Promise.all([
-      trig.triggered ? investigateEvent(ticker, fund.setor, trig) : Promise.resolve(null),
-      fcov.status !== "COMPLETE" ? fundamentalFallback(ticker, fund.setor) : Promise.resolve(null)
+      trig.triggered ? investigateEvent(ticker, fundamentals?.setor, trig) : Promise.resolve(null),
+      fundamentalFallback(ticker, fundamentals?.setor) // sempre: a API de multiplos nao e fonte de verdade (ex.: MOVI3 ROE 32% x RI 14,7%)
     ]);
     const ev = AtlasCore.normalizeEventResult(evRaw, trig);
-    if (fb) { const mg = AtlasCore.mergeFundamentals(fund, fb); fund = mg.data; fund._origens = mg.origins; fcov = AtlasCore.fundamentalCoverage(fund, fmodel); }
-    const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | IMPACTO="+(ev.impact||"n/d")+" | RELEVANCIA="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\n"+ev.events.map(e=>"- "+e.date+" | "+e.title+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
-    const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fund, geometry, { cov: fcov, model: fmodel }) + evBlock + extra, geometry, ticker);
+    const fres = AtlasCore.resolveFundamentals([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)]); // primaria > web > API
+    const fcov = AtlasCore.fundamentalCoverage(fres.flat, fmodel, fres.fields);
+    const fscore = fcov.scoreAllowed ? AtlasCore.scoreFundamentals(fres.fields, fmodel) : { score: null, components: [] };
+    const geography = AtlasCore.classifyGeography(fb && fb.geography);
+    geometry.geography = geography; // usado pelo post-check do texto do LLM
+    geometry.fundamentalsOfficial = Object.assign({}, ...Object.keys(fres.fields).filter(k => fres.fields[k].value !== null && fres.fields[k].status !== "CONFLICT" && fres.fields[k].status !== "INTEGRITY_ERROR").map(k => ({ [k]: fres.fields[k].value })));
+    const macro = AtlasCore.macroPlan(fmodel, geography);
+    const macroItems = macro.priorities ? await sectorMacro(macro) : [];
+    if (fres.errors.length || fres.conflicts.length) console.warn("[ATLAS][FUNDAMENTOS]", ticker, { errors: fres.errors, conflicts: fres.conflicts });
+    const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | RESUMO PONDERADO="+(ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
+    const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
+    const geoBlock = "\nGEOGRAFIA (oficial): operationalGeography="+geography.operationalGeography+" | foreignCurrencyDebtExposure="+geography.foreignCurrencyDebtExposure+" | foreignRevenueExposure="+geography.foreignRevenueExposure+"\n-> "+geography.text+" PROIBIDO dizer operacoes globais/receitas em multiplas moedas sem foreignRevenueExposure=EVIDENCED.\n";
+    const extraFun = "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
+    const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + extra, geometry, ticker);
     AtlasCore.applyEventToSis(data, ev);
-    data.fundamentalCoverage = fcov; data.fundamentalScore = null;
-    if (!fcov.scoreAllowed) { data.sis = data.sis || {}; data.sis.fun = Object.assign({}, data.sis.fun, { v: "AGUARDA", r: "Fundamentos INSUFICIENTES (cobertura "+fcov.coveragePct+"%, modelo "+fcov.model+") - score nao calculado. Ausentes: "+fcov.groupsMissing.join(", ") }); }
+    data.fundamentalCoverage = fcov; data.fundamentalScore = fscore.score; data.fundamentalFields = fres.fields; data.fundamentalIntegrity = { errors: fres.errors, conflicts: fres.conflicts }; data.geography = geography; data.macroItems = macroItems;
+    if (!fcov.scoreAllowed) { data.sis = data.sis || {}; data.sis.fun = Object.assign({}, data.sis.fun, { v: "AGUARDA", r: "Fundamentos INSUFICIENTES (cobertura "+fcov.coveragePct+"%, ponderada "+fcov.weightedCoveragePct+"%, modelo "+fcov.model+") - score nao calculado. Ausentes: "+fcov.groupsMissing.join(", ") }); }
+    else if (data.sis && data.sis.fun) { data.sis.fun.r = (data.sis.fun.r||"") + " | Fonte: "+fcov.dataQuality+" | score "+fscore.score+(fres.errors.length?" | "+fres.errors.length+" FUNDAMENTAL_INTEGRITY_ERROR (valores descartados)":""); }
     historyArr = [ticker, ...historyArr.filter(x=>x!==ticker)].slice(0,8);
     localStorage.setItem("ai_history", JSON.stringify(historyArr));
     renderHistory();
@@ -5704,9 +5862,9 @@ async function callClaudeWebJson(prompt) {
 // 2 tentativas: a 1a busca vazia NUNCA encerra a investigacao
 async function investigateEvent(ticker, setor, trig) {
   const base = "Voce e um pesquisador. Use a ferramenta de busca web. Ativo B3: "+ticker+(setor?" (setor: "+setor+")":"")+". O preco variou "+(trig.return1d!==null?trig.return1d.toFixed(2)+"% em 1 pregao":"")+(trig.return2d!==null?" e "+trig.return2d.toFixed(2)+"% em 2 pregoes":"")+". ";
-  const fmt = " Retorne APENAS JSON: {\"searchesRun\":N,\"state\":\"EVENT_FOUND|EVENT_NOT_FOUND\",\"events\":[{\"title\":\"\",\"date\":\"AAAA-MM-DD\",\"source_url\":\"https://...\",\"summary\":\"\",\"impact\":\"POSITIVE|NEGATIVE|MIXED|NEUTRAL\",\"relevance\":\"LOW|MEDIUM|HIGH|CRITICAL\",\"directlyRelatedToBusinessModel\":true}]}. Inclua SOMENTE eventos com URL real e data. Nao invente. Se nada for encontrado, events=[]. Classifique relevancia CRITICAL/HIGH quando o fato afetar diretamente o modelo economico da empresa (ex.: valor residual/depreciacao da frota para locadoras).";
+  const fmt = " Liste CADA evento separadamente (NAO agregue eventos diferentes em um so). Retorne APENAS JSON: {\"searchesRun\":N,\"state\":\"EVENT_FOUND|EVENT_NOT_FOUND\",\"events\":[{\"title\":\"\",\"date\":\"AAAA-MM-DD\",\"source_url\":\"https://...\",\"summary\":\"\",\"impact\":\"POSITIVE|NEGATIVE|MIXED|NEUTRAL\",\"relevance\":\"LOW|MEDIUM|HIGH|CRITICAL\",\"category\":\"COMPANY|SECTOR_FUNDAMENTAL|INDEX|MACRO|REGULATORY|OTHER\",\"confidence\":\"LOW|MEDIUM|HIGH\",\"directlyRelatedToBusinessModel\":true}]}. Inclua SOMENTE eventos com URL real e data. Nao invente. Se nada for encontrado, events=[]. Classifique relevancia CRITICAL/HIGH quando o fato afetar diretamente o modelo economico da empresa (ex.: preco de usados e valor residual da frota para locadoras). Eventos de indice (ex.: entrada em previa do Ibovespa) e de mercado geral tem categoria INDEX/MACRO.";
   const passes = [
-    base+"Pesquise noticias das ULTIMAS 24 HORAS e 3 DIAS sobre: o ticker, o nome da empresa, e o setor. Identifique o motivo do movimento."+fmt,
+    base+"Pesquise noticias das ULTIMAS 24 HORAS e 3 DIAS sobre: o ticker, o nome da empresa, o setor e o Ibovespa. Identifique TODOS os motivos do movimento."+fmt,
     base+"A primeira busca nao achou causa. Amplie: fato relevante CVM, comunicado de RI, resultado trimestral, rebaixamento de analistas, noticias do setor e macro dos ultimos 3 dias."+fmt
   ];
   let acc = { searchesRun: 0, events: [], state: "EVENT_NOT_FOUND" };
@@ -5720,9 +5878,31 @@ async function investigateEvent(ticker, setor, trig) {
   if (acc.failed && !acc.events.length) acc.state = "EVENT_UNCERTAIN";
   return acc;
 }
+// Fundamentos: fonte primaria (RI/CVM/B3) tem prioridade absoluta. 1a passada SO primarias; 2a (secundaria) so se faltar muito.
+// Retorna { sets:[mapas de campos com metadata], geography } ou null. A classificacao da fonte e feita pelo nucleo a partir da URL.
 async function fundamentalFallback(ticker, setor) {
-  const p = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Busque, NESTA ORDEM de prioridade: (1) Relacoes com Investidores da propria companhia, (2) CVM/B3 (ITR/DFP), (3) fonte secundaria, (4) consenso de mercado. Extraia do ultimo trimestre/12 meses: receita liquida, EBITDA, lucro liquido, margem liquida, margem EBITDA, ROIC, ROE, divida liquida, divida liquida/EBITDA, crescimento de receita YoY, fluxo de caixa. Valores monetarios em R$ milhoes; percentuais como numero (ex.: 12.5). Use null para o que nao achar; NAO estime. Retorne APENAS JSON: {\"receita_liquida\":null,\"ebitda\":null,\"lucro_liquido\":null,\"margem_liquida\":null,\"margem_ebitda\":null,\"roic\":null,\"roe\":null,\"divida_liquida\":null,\"divida_liquida_ebitda\":null,\"crescimento_receita_yoy\":null,\"fluxo_caixa\":null,\"periodo\":\"\",\"fonte_url\":\"\"}";
-  try { return await callClaudeWebJson(p); } catch(e) { console.warn("[ATLAS][FUND] fallback falhou:", e.message); return null; }
+  const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRental":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
+  const geo = '"geography":{"operationalPresence":"Brazil|global|mixed|unknown","internationalDebt":true,"foreignRevenuePct":null,"foreignRevenueEvidence":"url ou vazio"}';
+  const common = " Cada campo = {value, unit, period, source_url}; dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
+  const p1 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Busque SOMENTE fontes PRIMARIAS: o release de resultados / central de resultados do ULTIMO trimestre no site de Relacoes com Investidores (RI) da companhia, e o ITR/DFP na CVM (rad.cvm.gov.br) ou B3. NAO use portais, blogs ou agregadores."+common;
+  const p2 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Fontes primarias nao trouxeram dados suficientes. Busque fontes secundarias confiaveis (consenso, portais financeiros) para os campos ainda ausentes; informe sempre a URL e o periodo."+common;
+  const sets = []; let geography = null, any = false;
+  for (const p of [p1, p2]) {
+    try {
+      const j = await callClaudeWebJson(p); any = true;
+      sets.push(AtlasCore.fundFromWeb(j)); if (!geography && j.geography) geography = j.geography;
+      const prim = Object.values(sets[sets.length-1]).filter(f => f.verified).length;
+      if (p === p1 && prim >= 5) break; // primarias suficientes: nao busca secundarias
+    } catch(e) { console.warn("[ATLAS][FUND] fallback falhou:", e.message); }
+  }
+  return any ? { sets, geography } : null;
+}
+// Macro setorial (so para modelos com prioridades, ex.: LOCADORA). Itens sem URL/data sao descartados.
+async function sectorMacro(plan) {
+  if (!plan || !plan.priorities) return [];
+  const p = "Use a ferramenta de busca web. Levante o estado ATUAL (data e fonte) destes fatores para o setor de locacao de veiculos no Brasil: "+plan.priorities.join("; ")+". Retorne APENAS JSON: {\"items\":[{\"factor\":\"\",\"value\":\"\",\"date\":\"AAAA-MM-DD\",\"source_url\":\"https://...\",\"direction\":\"FAVORAVEL|DESFAVORAVEL|NEUTRO\"}]}. Inclua SOMENTE itens com URL real e data; nao invente numeros.";
+  try { const j = await callClaudeWebJson(p); return (Array.isArray(j.items)?j.items:[]).filter(i => i && i.factor && i.value && /^https?:\/\//.test(String(i.source_url||"")) && i.date).slice(0, 9); }
+  catch(e) { console.warn("[ATLAS][MACRO] falhou:", e.message); return []; }
 }
 
 async function fetchFundamentals(ticker) {
