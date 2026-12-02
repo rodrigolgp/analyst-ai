@@ -1,6 +1,6 @@
 
 // B3 aberta (10h-17h BRT, seg-sex): volume parcial NAO normalizado por horario nao entra no score
-function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<=17; }
+function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<18.5; } // 10:00-18:30 BRT: regular+call+after; volume do dia so consolida depois
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   if (req.method === "OPTIONS") return res.status(200).end();
@@ -215,7 +215,7 @@ export default async function handler(req, res) {
 
       const total = pontosAlta+pontosBaixa;
       const confScore = total>0 ? Math.round((pontosAlta/total)*100) : 50;
-      const confDirecao = confScore>=65?"COMPRA_FORTE":confScore>=55?"COMPRA":confScore<=35?"VENDA_FORTE":confScore<=45?"VENDA":"NEUTRO";
+      const _st=Math.abs(confScore-50)*2, confDirecao=(_st<20?"FRACO":_st<45?"MODERADO":_st<70?"FORTE":"MUITO_FORTE")+"_"+(confScore>=55?"ALTA":confScore<=45?"BAIXA":"NEUTRA");
 
       // Kelly
       const taxaAcerto = confScore>60?60:confScore>50?55:45;
