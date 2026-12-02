@@ -218,7 +218,7 @@ export default async function handler(req, res) {
       return {pattern:best.name,bias:best.bias,confianca:best.confianca};
     }
 
-    function calcConfluencia(rsiPond, macd, bollinger, volume, vwap, tendencia, candle) {
+    function calcConfluencia(rsiPond, macd, bollinger, volume, vwap, candle) {
       let pontosAlta=0,pontosBaixa=0;
       const sinais=[];
       if (rsiPond) {
@@ -241,10 +241,8 @@ export default async function handler(req, res) {
       }
       if (volume&&(volume.status==="EXPLOSIVO"||volume.status==="MUITO_ACIMA")){sinais.push("VOLUME_CONFIRMADOR");pontosAlta++;}
       if (vwap){if(vwap.acima){sinais.push("ACIMA_VWAP");pontosAlta+=2;}else{sinais.push("ABAIXO_VWAP");pontosBaixa+=2;}}
-      if (tendencia==="ALTA_FORTE"){sinais.push("TENDENCIA_ALTA_FORTE");pontosAlta+=3;}
-      else if (tendencia==="ALTA"){sinais.push("TENDENCIA_ALTA");pontosAlta+=2;}
-      else if (tendencia==="BAIXA_FORTE"){sinais.push("TENDENCIA_BAIXA_FORTE");pontosBaixa+=3;}
-      else if (tendencia==="BAIXA"){sinais.push("TENDENCIA_BAIXA");pontosBaixa+=2;}
+      // v1.2: a tendencia (string antiga) NAO entra mais no score/ranking. A estrutura de tendencia
+      // (trendShort/Medium/Long/Regime) e calculada no nucleo deterministico do front (engine-core).
       if (candle&&candle.bias==="ALTA"){sinais.push("CANDLE_"+candle.pattern);pontosAlta+=Math.round(candle.confianca/25);}
       else if (candle&&candle.bias==="BAIXA"){sinais.push("CANDLE_"+candle.pattern);pontosBaixa+=Math.round(candle.confianca/25);}
       const total=pontosAlta+pontosBaixa;
@@ -337,7 +335,7 @@ export default async function handler(req, res) {
       // Nao marca como suspeito baseado no volume ao vivo (que e parcial durante o pregao)
       dado_suspeito: volRatio < 0.01 && avgVol > 1000000 // threshold mais conservador: apenas casos extremos
     };
-    const confluencia=calcConfluencia(rsiPonderado,macd,bollinger,volume,vwap,tendencia,candle);
+    const confluencia=calcConfluencia(rsiPonderado,macd,bollinger,volume,vwap,candle);
     const taxaAcerto=confluencia.score>60?60:confluencia.score>50?55:45;
     const rrEst=rrNatural>0?Math.min(rrNatural,3):1.5;
     const p=taxaAcerto/100,q2=1-p,kelly=Math.max(0,Math.min((p*rrEst-q2)/rrEst*100,25));
@@ -370,7 +368,7 @@ export default async function handler(req, res) {
       ticker,mercado:isB3?"B3":"NYSE/NASDAQ",moeda:isB3?"R$":"US$",
       preco_atual:precoAtual,
       variacao_hoje:prev?parseFloat(((precoAtual-prev)/prev*100).toFixed(2)):0,
-      dias_historico:validData.length,tendencia,confluencia,
+      dias_historico:validData.length,tendencia_legado:tendencia,confluencia,
       candle_pattern:candle,smart_money:smartMoney,
       indicadores:{
         rsi:{rsi5,rsi9,rsi14,rsi_ponderado:rsiPonderado,zona:rsiPonderado==null?"INDISPONIVEL":rsiPonderado>70?"SOBRECOMPRADO":rsiPonderado<30?"SOBREVENDIDO":"NEUTRO"},
