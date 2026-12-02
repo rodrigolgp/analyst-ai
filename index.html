@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.4.0';
+  const ENGINE_SCHEMA_VERSION = '1.5.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -497,12 +497,16 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // volume e CONFIRMACAO, nunca veto. Durante o pregao sem RVOL normalizado nao se classifica.
   function classifyVolume(ratio, ctx) {
     const intraday = !!(ctx && ctx.intraday), norm = ctx && ctx.normalizedRvol !== undefined && ctx.normalizedRvol !== null ? num(ctx.normalizedRvol) : null;
-    if (intraday && norm === null) { const raw = num(ratio); return { cls: 'VOLUME_INTRADAY_UNNORMALIZED', label: 'VOLUME_INTRADAY_UNNORMALIZED', ratio: null, rawRatio: raw, usable: false, role: 'CONFIRMACAO',
-      info: raw === null ? 'volume intraday sem normalizacao por horario' : Math.round(raw * 100) + '% do volume diario medio, comparacao nao ajustada pelo horario (informativo: nao altera score, trava nem narrativa).' }; }
+    if (intraday && norm === null) {
+      const raw = num(ratio), vt = num(ctx && ctx.volumeToday);
+      const fv = vt === null ? null : (vt >= 1e6 ? (vt / 1e6).toFixed(2).replace('.', ',') + 'M' : vt >= 1e3 ? (vt / 1e3).toFixed(1).replace('.', ',') + 'K' : String(Math.round(vt)));
+      return { cls: 'INTRADAY_UNNORMALIZED', label: 'INTRADAY_UNNORMALIZED', ratio: null, rawRatio: raw, usable: false, role: 'CONFIRMACAO', volumeScoreContribution: null, volumeGate: 'UNAVAILABLE',
+        info: raw === null ? 'Volume intraday sem normalizacao por horario; nao utilizado para classificacao.' : (fv ? 'Volume acumulado: ' + fv + '; equivalente a ' : 'Volume acumulado equivalente a ') + raw.toFixed(2).replace('.', ',') + 'x do volume medio diario completo. Comparacao nao ajustada pelo horario e, portanto, nao utilizada para classificacao.' };
+    }
     const r = intraday ? norm : num(ratio);
-    if (r === null) return { cls: 'INDISPONIVEL', label: 'VOLUME INDISPONIVEL', ratio: null, usable: false, role: 'CONFIRMACAO' };
+    if (r === null) return { cls: 'INDISPONIVEL', label: 'VOLUME INDISPONIVEL', ratio: null, usable: false, role: 'CONFIRMACAO', volumeScoreContribution: null, volumeGate: 'UNAVAILABLE' };
     const cls = r < 0.5 ? 'FRACO' : r < 0.8 ? 'ABAIXO_DA_MEDIA' : r < 1.3 ? 'NORMAL' : r < 2 ? 'FORTE' : 'MUITO_FORTE'; // limiares provisorios
-    return { cls, label: cls, ratio: r, usable: true, role: 'CONFIRMACAO' };
+    return { cls, label: cls, ratio: r, usable: true, role: 'CONFIRMACAO', volumeScoreContribution: 'CONFIRMATION_ONLY', volumeGate: 'AVAILABLE' };
   }
 
   // ---------- eventos / noticias ----------
@@ -562,7 +566,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     out.events = evs;
     if (evs.length) {
       out.state = 'EVENT_FOUND';
-      const ag = aggregateEvents(evs); out.impact = ag.impact; out.relevance = ag.relevance; out.netEventBias = ag.netEventBias;
+      const ag = aggregateEvents(evs); out.impact = ag.impact; out.relevance = ag.relevance; out.netEventBias = ag.netEventBias; out.netEventBiasLabel = ag.impact;
       if (!out.impact || !out.relevance) { out.notes = 'evento encontrado mas impacto/relevancia nao classificados'; }
     } else if (raw.state === 'EVENT_NOT_FOUND' && out.searchesRun >= 2) {
       out.state = 'EVENT_NOT_FOUND'; out.notes = 'nenhum evento verificavel apos ' + out.searchesRun + ' buscas';
@@ -577,7 +581,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       const strong = ev.relevance === 'HIGH' || ev.relevance === 'CRITICAL';
       const v = ev.impact === 'POSITIVE' ? 'COMPRA' : (ev.impact === 'NEGATIVE' && strong) ? 'VENDA' : 'AGUARDA';
       const list = ev.events.slice(0, 6).map(e => '[' + e.category + '] ' + e.title + ' (' + e.date + ') ' + (e.impact || 'n/d') + '/' + (e.relevance || 'n/d')).join(' ; ');
-      return { v, r: 'EVENT_FOUND | resumo ponderado: ' + (ev.impact || 'NAO CLASSIFICADO') + ' (netEventBias ' + (ev.netEventBias === null ? 'n/d' : ev.netEventBias) + ', relevancia max ' + (ev.relevance || 'n/d') + ') | eventos: ' + list };
+      return { v, r: 'EVENT_FOUND | NET_EVENT_BIAS=' + (ev.impact || 'NAO CLASSIFICADO') + ' (netEventBias ' + (ev.netEventBias === null ? 'n/d' : ev.netEventBias) + ', relevancia max ' + (ev.relevance || 'n/d') + ') | eventos: ' + list };
     }
     if (ev.state === 'EVENT_NOT_FOUND') return { v: 'AGUARDA', r: 'EVENT_NOT_FOUND | movimento atipico (' + ev.reasons.join('; ') + ') sem evento verificavel apos ' + ev.searchesRun + ' buscas. Causa desconhecida: tratar como risco, nao como ausencia de catalisador.' };
     return { v: 'AGUARDA', r: 'EVENT_UNCERTAIN | movimento atipico (' + ev.reasons.join('; ') + ') com investigacao inconclusiva' + (ev.notes ? ' (' + ev.notes + ')' : '') + '. Causa desconhecida.' };
@@ -740,11 +744,22 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return { model, priorities: pr, dollarRelevant: dollar, dollarRule, text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. ' + dollarRule : '' };
   }
 
+  // ---------- MACD x Signal ----------
+  function macdRelation(macd, signal, histogram) {
+    const m = num(macd), s = num(signal), h = num(histogram);
+    if (m === null || s === null) return { macdVsSignal: 'UNKNOWN', histogramExpected: null, histogramConsistent: null, text: 'MACD/Signal indisponiveis: nao comparar.' };
+    const f4 = (v) => (v < 0 ? '-' : '') + Math.abs(v).toFixed(4).replace('.', ','), fs = (v) => (v >= 0 ? '+' : '-') + Math.abs(v).toFixed(4).replace('.', ',');
+    const rel = Math.abs(m - s) < 5e-5 ? 'EQUAL' : m > s ? 'ABOVE' : 'BELOW', exp = Math.round((m - s) * 1e4) / 1e4;
+    const cons = h === null ? null : Math.abs(h - (m - s)) <= 2e-4; // histograma ~= MACD - Signal (arredondamento de 4 casas)
+    const word = rel === 'ABOVE' ? 'acima do' : rel === 'BELOW' ? 'abaixo do' : 'igual ao';
+    return { macdVsSignal: rel, histogramExpected: exp, histogramConsistent: cons, text: 'MACD ' + word + ' Signal (MACD ' + f4(m) + (rel === 'ABOVE' ? ' > ' : rel === 'BELOW' ? ' < ' : ' = ') + 'Signal ' + f4(s) + '; histograma esperado ' + fs(exp) + (h === null ? '' : '; reportado ' + fs(h)) + (cons === false ? ' - INCONSISTENTE' : '') + ').' };
+  }
+
   // ---------- alvo x resistencia ----------
   // tolerancia: max(2 ticks de R$0,01, 0,5% da resistencia). Compara em centavos (sem erro de ponto flutuante).
-  function targetResistance(target, resistance) {
+  function targetResistance(target, resistance, label) {
     const t = num(target), r = num(resistance);
-    if (t === null || r === null || r <= 0) return { relation: 'UNKNOWN', distanceAbs: null, tolerance: null, needsBreakout: null, text: 'relacao alvo x resistencia indisponivel' };
+    if (t === null || r === null || r <= 0) return { relation: 'UNKNOWN', classification: 'UNKNOWN', distanceAbs: null, distanceFromTargetToResistancePct: null, distPctAbs: null, distanceText: 'distancia alvo x resistencia indisponivel', tolerance: null, needsBreakout: null, text: 'relacao alvo x resistencia indisponivel' };
     const tc = Math.round(t * 100), rc = Math.round(r * 100), tolC = Math.max(2, Math.round(rc * 0.005)), d = tc - rc, dAbs = Math.abs(d) / 100, f = (v) => 'R$' + v.toFixed(2).replace('.', ',');
     let relation, text, needsBreakout;
     if (d === 0) { relation = 'TARGET_AT_RESISTANCE'; needsBreakout = false; text = 'Alvo coincide com a resistencia principal (' + f(r) + '); upside adicional acima do alvo exige rompimento.'; }
@@ -752,7 +767,11 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     else if (d > 0 && d <= tolC) { relation = 'TARGET_AT_OR_JUST_ABOVE_RESISTANCE'; needsBreakout = true; text = 'Alvo ' + f(dAbs) + ' acima da resistencia (' + f(r) + '), dentro da tolerancia: o alvo exige rompimento marginal da resistencia.'; }
     else if (d < 0) { relation = 'TARGET_BELOW_RESISTANCE'; needsBreakout = false; text = 'Alvo esta ' + f(dAbs) + ' abaixo da resistencia (' + f(r) + '); nao exige rompimento.'; }
     else { relation = 'TARGET_ABOVE_RESISTANCE'; needsBreakout = true; text = 'Alvo esta ' + f(dAbs) + ' acima da resistencia (' + f(r) + '); o alvo exige rompimento confirmado da resistencia.'; }
-    return { relation, distanceAbs: dAbs, signedDistance: d / 100, tolerance: tolC / 100, needsBreakout, text };
+    // distancia padronizada (pedido): (resistencia / alvo - 1) * 100. Positiva = resistencia ACIMA do alvo. O texto nunca usa percentual com sinal.
+    const dp = Math.round((r / t - 1) * 10000) / 100, pct = Math.abs(dp).toFixed(2).replace('.', ','), lb = 'Target ' + (label || ''), lbs = lb.trim();
+    const distanceText = dp >= 0 ? 'Resistencia esta ' + pct + '% acima do ' + lbs + ' (' + f(dAbs) + ' entre ambos).' : lbs + ' esta ' + (Math.round((t / r - 1) * 10000) / 100).toFixed(2).replace('.', ',') + '% acima da resistencia (' + f(dAbs) + ' entre ambos).';
+    const classification = (relation === 'TARGET_BELOW_RESISTANCE' || relation === 'TARGET_ABOVE_RESISTANCE') ? relation : 'TARGET_AT_RESISTANCE';
+    return { relation, classification, distanceAbs: dAbs, signedDistance: d / 100, distanceFromTargetToResistancePct: dp, distPctAbs: dp >= 0 ? Math.abs(dp) : Math.round((t / r - 1) * 10000) / 100, distanceText, tolerance: tolC / 100, needsBreakout, text };
   }
   // avaliacao de margem SEM rotulo absoluto ("critica"): so com benchmark (historico proprio, pares ou tendencia) ha comparacao
   function assessMargin(value, label, bench) {
@@ -847,6 +866,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const m = (ind.indicadores && ind.indicadores.medias) || {};
     const st = mmStack(g.price, m.mm9, m.mm21, m.mm50, m.mm200);
     const tr = trendStructure(g.price, m.mm9, m.mm21, m.mm50, m.mm200);
+    const mc = macdRelation(ind.indicadores && ind.indicadores.macd && ind.indicadores.macd.macd, ind.indicadores && ind.indicadores.macd && ind.indicadores.macd.signal, ind.indicadores && ind.indicadores.macd && ind.indicadores.macd.histogram);
     const errs = g.integrityErrors.slice();
     let status = g.integrityStatus;
     if (o.asOf !== undefined && o.asOf !== null && o.asOf !== '') {
@@ -862,10 +882,12 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       reward30Abs: g.reward30Abs, upside30dPct: g.upside30Pct, rewardRisk30d: g.rr30,
       priceVsMm9: priceVsMA(g.price, m.mm9), priceVsMm21: priceVsMA(g.price, m.mm21),
       priceVsMm50: priceVsMA(g.price, m.mm50), priceVsMm200: priceVsMA(g.price, m.mm200),
-      targetResistance: targetResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
+      targetResistance: targetResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia, '30D'),
+      targetResistance15d: targetResistance(g.target15, ind.suporte_resistencia && ind.suporte_resistencia.resistencia, '15D'),
+      macdVsSignal: mc.macdVsSignal, macdHistogramExpected: mc.histogramExpected, macdHistogramConsistent: mc.histogramConsistent, macdText: mc.text,
       upsideToResistancePct: (g.price > 0 && num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia) !== null) ? upsidePct(g.price, ind.suporte_resistencia.resistencia) : null,
       mmStack: st.stack, trendShort: tr.trendShort, trendMedium: tr.trendMedium, trendLong: tr.trendLong, trendRegime: tr.trendRegime,
-      volume: classifyVolume(ind.indicadores && ind.indicadores.volume && ind.indicadores.volume.ratio, { intraday: o.intraday === undefined ? isB3Session(new Date()) : !!o.intraday }),
+      volume: classifyVolume(ind.indicadores && ind.indicadores.volume && ind.indicadores.volume.ratio, { intraday: o.intraday === undefined ? isB3Session(new Date()) : !!o.intraday, volumeToday: o.volumeToday !== undefined ? o.volumeToday : (ind.indicadores && ind.indicadores.volume && ind.indicadores.volume.atual) }),
       integrityStatus: status, integrityErrors: errs,
       targetSource: 'ATR_RESISTENCIA_DETERMINISTICO',
       engineSchemaVersion: ENGINE_SCHEMA_VERSION, analysisSchemaVersion: ANALYSIS_SCHEMA_VERSION
@@ -910,6 +932,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + 'PRICE_VS_MM9=' + g.priceVsMm9 + ' | PRICE_VS_MM21=' + g.priceVsMm21 + ' | PRICE_VS_MM50=' + g.priceVsMm50 + ' | PRICE_VS_MM200=' + g.priceVsMm200 + '\n'
       + 'MM_STACK=' + g.mmStack + ' | INTEGRIDADE=' + g.integrityStatus + '\n'
       + 'ALVO_X_RESISTENCIA=' + g.targetResistance.relation + ' | ' + g.targetResistance.text + '\n'
+      + 'DISTANCIA_TARGET15D_RESISTENCIA: ' + g.targetResistance15d.distanceText + ' | DISTANCIA_TARGET30D_RESISTENCIA: ' + g.targetResistance.distanceText + ' (use estas frases; nunca percentual com sinal negativo)\n'
+      + 'MACD_VS_SIGNAL=' + g.macdVsSignal + ' | ' + g.macdText + '\n'
       + 'TREND_SHORT=' + g.trendShort + ' | TREND_MEDIUM=' + g.trendMedium + ' | TREND_LONG=' + g.trendLong + ' | TREND_REGIME=' + g.trendRegime + '\n'
       + 'VOLUME=' + g.volume.label + (g.volume.ratio !== null ? ' (' + g.volume.ratio.toFixed(2) + 'x)' : '') + ' | Volume e fator de CONFIRMACAO, nunca veto: NAO use "red flag" para volume.' + (g.volume.info ? ' ' + g.volume.info : '') + '\n'
       + 'ABOVE = preco acima da media; BELOW = abaixo; UNKNOWN = dado indisponivel (nao comente).\n'
@@ -988,6 +1012,20 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (/instituciona\w*\s+(?:est[aá]\s+)?(?:comprand|acumulan)|smart\s*money\s+(?:est[aá]\s+)?(?:comprand|acumulan)|grandes?\s+players?\s+(?:est[aá]\s+)?comprand/i.test(t)) out.push({ severity: 'WARN', issue: 'Afirmacao de fluxo institucional nao comprovada pelos dados disponiveis' });
     if (/red\s*flag[^.!?]{0,80}(?:volume|liquidez)|(?:volume|liquidez)[^.!?]{0,80}red\s*flag/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume nao e veto: "red flag" para volume e proibido (fator de confirmacao)' });
     if (/opera[cç][õo]es?\s+globais|opera[cç][aã]o\s+global|presen[cç]a\s+global|receitas?\s+em\s+m[uú]ltiplas\s+moedas/i.test(t) && !(g.geography && g.geography.foreignRevenueExposure === 'EVIDENCED')) out.push({ severity: 'BLOCK', issue: 'Afirmacao de operacao global/receita em multiplas moedas sem evidencia de receita no exterior' });
+    // MACD x Signal: relacao oficial; texto contraditorio e removido/regenerado
+    if (g.macdVsSignal) {
+      const exp = (x) => x === 'acima' ? 'BELOW' : 'ABOVE';  // "signal acima do macd" => MACD abaixo do Signal
+      const a1 = /(?:signal|sinal)\s+(?:est[aá]\s+)?(acima|abaixo)\s+d[oa]\s+(?:linha\s+d[oa]\s+)?macd/gi; let q1;
+      while ((q1 = a1.exec(t)) !== null) if (g.macdVsSignal !== exp(q1[1].toLowerCase())) out.push({ severity: 'BLOCK', issue: 'Texto diz "Signal ' + q1[1] + ' do MACD" mas macdVsSignal=' + g.macdVsSignal });
+      const a2 = /\bmacd\s+(?:est[aá]\s+)?(acima|abaixo)\s+d[oa]\s+(?:linha\s+d[oa]\s+)?(?:signal|sinal)/gi; let q2;
+      while ((q2 = a2.exec(t)) !== null) if (g.macdVsSignal !== (q2[1].toLowerCase() === 'acima' ? 'ABOVE' : 'BELOW')) out.push({ severity: 'BLOCK', issue: 'Texto diz "MACD ' + q2[1] + ' do Signal" mas macdVsSignal=' + g.macdVsSignal });
+    }
+    // distancia alvo x resistencia: sem percentual negativo ambiguo e magnitude igual a oficial
+    if (/dist[aâ]ncia[^.!?]{0,40}[-−]\s*\d+(?:[.,]\d+)?\s*%[^.!?]{0,40}resist/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Distancia ate a resistencia com percentual negativo ambiguo' });
+    if (g.targetResistance15d && g.targetResistance) {
+      const offs = [g.targetResistance15d.distPctAbs, g.targetResistance.distPctAbs, g.upsideToResistancePct];
+      lvl('Distancia target x resistencia', /resist[eê]ncia\s+(?:est[aá]\s+)?(?:a\s+)?(\d+(?:[.,]\d+)?)\s*%\s+(?:acima|abaixo)\s+d[oa]\s+(?:target|alvo)/gi, offs, 0.15);
+    }
     const tr = g.targetResistance;
     if (tr && tr.relation !== 'UNKNOWN') {
       // 'upside adicional acima do alvo exige rompimento' e correto (e o texto padrao); so o ALVO em si nao pode exigir rompimento se esta abaixo/na resistencia
@@ -996,7 +1034,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       if (sd && ((sd[2].toLowerCase() === 'acima' && tr.signedDistance < 0) || (sd[2].toLowerCase() === 'abaixo' && tr.signedDistance > 0))) out.push({ severity: 'BLOCK', issue: 'Sinal da distancia alvo x resistencia invertido (' + sd[2] + ') vs relation=' + tr.relation });
     }
     if (/margem[^.!?]{0,80}cr[ií]tic[ao]|cr[ií]tic[ao][^.!?]{0,40}margem/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Margem nao pode ser classificada como "critica" sem benchmark' });
-    if (g.volume && g.volume.usable === false && /volume[^.!?]{0,60}(?:\b(?:fraco|abaixo da m[eé]dia|normal|forte|muito forte)\b)/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume intraday nao normalizado nao pode ser classificado (fraco/normal/forte)' });
+    if (g.volume && g.volume.usable === false) { // pregao aberto sem RVOL ajustado: nenhuma classificacao/leitura direcional de volume
+      if (/volume[^.!?]{0,60}\b(?:fraco|fraca|fraqueza|reduzid[oa]|baix[oa]|abaixo|acima|elevad[oa]|alto|normal|forte|aquecid[oa]|seco)\b/i.test(t) || /\b(?:fraco|reduzid[oa]|baix[oa]|elevad[oa])\b[^.!?]{0,20}volume/i.test(t) || /\b\d+[.,]\d+\s*x\b[^.!?]{0,50}\b(?:abaixo|acima|fraco|forte|normal|reduzid[oa])\b/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume intraday nao normalizado nao pode ser classificado nem usado direcionalmente' });
+    }
     if (g.trendRegime && g.trendRegime !== 'UNKNOWN' && g.trendRegime !== 'MIXED' && /tend[eê]ncia\s+(?:de\s+)?(?:curto\s+prazo\s+)?lateral/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz tendencia lateral mas trend_regime=' + g.trendRegime });
     return { ok: out.filter(x => x.severity === 'BLOCK').length === 0, issues: out };
   }
@@ -1064,7 +1104,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, targetResistance, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, targetResistance, macdRelation, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -2795,6 +2835,9 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
     + "\nREGRAS NUMERICAS (OBRIGATORIAS):\n"
     + "- Voce NAO define nem recalcula alvo, stop, upside, downside ou R/R. NAO retorne esses numeros no JSON (o sistema preenche com os valores oficiais acima).\n"
     + "- Ao citar qualquer numero desses no texto, copie exatamente o valor oficial. Ao citar medias, use apenas ABOVE/BELOW dos campos PRICE_VS_MM*; se UNKNOWN, nao comente.\n"
+    + "- MACD: use SOMENTE a relacao oficial MACD_VS_SIGNAL (ABOVE = MACD acima do Signal; BELOW = abaixo). Nunca escreva o contrario. Histograma = MACD - Signal.\n"
+    + "- DISTANCIA ALVO x RESISTENCIA: use as frases oficiais DISTANCIA_TARGET15D/30D_RESISTENCIA; nunca percentual com sinal negativo.\n"
+    + "- VOLUME com pregao aberto e INTRADAY_UNNORMALIZED: reproduza apenas o texto oficial de volume acumulado; PROIBIDO 'volume abaixo da media', 'volume fraco', 'volume reduzido' ou 'red flag de volume'.\n"
     + "- HORIZONTE: o investidor aceita 15 OU 30 dias. Use RR_15D/UPSIDE_15D ou RR_30D/UPSIDE_30D oficiais para decidir e informe em prazo_recomendado (15 ou 30) qual horizonte governa a decisao.\n"
     + "- Se o horizonte escolhido tiver RR < 1,50 : 1 ou UPSIDE < 4%, o sinal deve ser AGUARDA. Justifique em 'just' qual horizonte sustenta a decisao.\n"
     + (geo.integrityStatus !== "OK" ? "- ATENCAO: INTEGRIDADE="+geo.integrityStatus+" ("+geo.integrityErrors.join("; ")+"). NAO recomende COMPRA; explique a limitacao dos dados.\n" : "");
@@ -3131,7 +3174,7 @@ async function analyze(tickerOverride) {
     let quote = quoteRaw;
     if (mp) quote = { price:mp, change:quote&&quote.change||"0.00", high:quote&&quote.high||mp, low:quote&&quote.low||mp, volume:quote&&quote.volume||0, prevClose:quote&&quote.prevClose||mp, market:quote&&quote.market||(ticker.match(/^[A-Z]{4}[0-9]{1,2}$/)?"B3":"NYSE/NASDAQ"), currency:quote&&quote.currency||(ticker.match(/^[A-Z]{4}[0-9]{1,2}$/)?"R$":"US$"), name:quote&&quote.name||ticker, source:"Manual" };
     // Geometria canonica: UNICA fonte de preco/stop/alvos/R-R/medias para tela, prompt, travas e posicao
-    const geometry = AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators, asOf: quote?.time });
+    const geometry = AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators, asOf: quote?.time, volumeToday: quote?.volume });
     // v1.3: eventos + fundamentos validados contra fonte primaria + geografia + macro setorial, antes do LLM
     const todayISO = new Date().toISOString().slice(0, 10);
     const rets = AtlasCore.returnsFromBars(indicators?.historico_recente, quote?.price, todayISO);
@@ -3151,13 +3194,15 @@ async function analyze(tickerOverride) {
     const macro = AtlasCore.macroPlan(fmodel, geography);
     const macroItems = macro.priorities ? await sectorMacro(macro) : [];
     if (fres.errors.length || fres.conflicts.length) console.warn("[ATLAS][FUNDAMENTOS]", ticker, { errors: fres.errors, conflicts: fres.conflicts });
-    const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | RESUMO PONDERADO="+(ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
+    const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | NET_EVENT_BIAS="+(ev.netEventBiasLabel||ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
     const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
     const geoBlock = "\nGEOGRAFIA (oficial): operationalGeography="+geography.operationalGeography+" | foreignCurrencyDebtExposure="+geography.foreignCurrencyDebtExposure+" | foreignRevenueExposure="+geography.foreignRevenueExposure+"\n-> "+geography.text+" PROIBIDO dizer operacoes globais/receitas em multiplas moedas sem foreignRevenueExposure=EVIDENCED.\n";
     const extraFun = "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
     const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + extra, geometry, ticker);
     AtlasCore.applyEventToSis(data, ev);
     data.fun = AtlasCore.fundamentalsDisplay(fres.fields); // card de fundamentos 100% dos campos validados (o LLM nao preenche numeros)
+    // card TECNICO: volume e MACD vem do nucleo (o LLM escrevia 'ABAIXO'/'Signal acima do MACD' direto no card)
+    data.tec = Object.assign({}, data.tec, { volume: geometry.volume.usable ? geometry.volume.label+" ("+geometry.volume.ratio.toFixed(2)+"x media)" : geometry.volume.info, macd: geometry.macdText });
     data.fundamentalCoverage = fcov; data.fundamentalScore = fscore.score; data.fundamentalFields = fres.fields; data.fundamentalIntegrity = { errors: fres.errors, conflicts: fres.conflicts }; data.geography = geography; data.macroItems = macroItems;
     if (!fcov.scoreAllowed) { data.sis = data.sis || {}; data.sis.fun = Object.assign({}, data.sis.fun, { v: "AGUARDA", r: "Fundamentos INSUFICIENTES (cobertura "+fcov.coveragePct+"%, ponderada "+fcov.weightedCoveragePct+"%, modelo "+fcov.model+") - score nao calculado. Ausentes: "+fcov.groupsMissing.join(", ") }); }
     else if (data.sis && data.sis.fun) { data.sis.fun.r = (data.sis.fun.r||"") + " | Fonte: "+fcov.dataQuality+" | score "+fscore.score+(fres.errors.length?" | "+fres.errors.length+" FUNDAMENTAL_INTEGRITY_ERROR (valores descartados)":""); }
