@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.3.0';
+  const ENGINE_SCHEMA_VERSION = '1.4.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -497,7 +497,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // volume e CONFIRMACAO, nunca veto. Durante o pregao sem RVOL normalizado nao se classifica.
   function classifyVolume(ratio, ctx) {
     const intraday = !!(ctx && ctx.intraday), norm = ctx && ctx.normalizedRvol !== undefined && ctx.normalizedRvol !== null ? num(ctx.normalizedRvol) : null;
-    if (intraday && norm === null) return { cls: 'INTRADAY_NAO_NORMALIZADO', label: 'VOLUME INTRADAY NAO NORMALIZADO', ratio: null, usable: false, role: 'CONFIRMACAO' };
+    if (intraday && norm === null) { const raw = num(ratio); return { cls: 'VOLUME_INTRADAY_UNNORMALIZED', label: 'VOLUME_INTRADAY_UNNORMALIZED', ratio: null, rawRatio: raw, usable: false, role: 'CONFIRMACAO',
+      info: raw === null ? 'volume intraday sem normalizacao por horario' : Math.round(raw * 100) + '% do volume diario medio, comparacao nao ajustada pelo horario (informativo: nao altera score, trava nem narrativa).' }; }
     const r = intraday ? norm : num(ratio);
     if (r === null) return { cls: 'INDISPONIVEL', label: 'VOLUME INDISPONIVEL', ratio: null, usable: false, role: 'CONFIRMACAO' };
     const cls = r < 0.5 ? 'FRACO' : r < 0.8 ? 'ABAIXO_DA_MEDIA' : r < 1.3 ? 'NORMAL' : r < 2 ? 'FORTE' : 'MUITO_FORTE'; // limiares provisorios
@@ -632,8 +633,10 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     revenueGrowthYoy: ['crescimento_receita_yoy'], freeCashFlow: ['fluxo_caixa'], evEbitda: ['ev_ebitda'], pe: ['pl'], pb: ['pvp'], debtToEquity: ['divida_pl'], revenueGrowth: ['crescimento_receita'], dividendYield: ['dy'] };
   // campo -> unidade padrao (dinheiro em R$ milhoes)
   const FUND_CANON = { revenue: 'R$ mi', ebitda: 'R$ mi', ebit: 'R$ mi', netIncome: 'R$ mi', netDebt: 'R$ mi', freeCashFlow: 'R$ mi',
-    marginNetConsolidated: '%', marginNetRental: '%', marginEbitdaConsolidated: '%', marginEbitdaRental: '%', marginNetUnspecified: '%', marginEbitdaUnspecified: '%',
+    marginNetConsolidated: '%', marginNetRental: '%', marginEbitdaConsolidated: '%', marginEbitdaRental: '%', marginEbitdaUsedCars: '%', marginNetUnspecified: '%', marginEbitdaUnspecified: '%',
     roic: '%', roe: '%', roa: '%', revenueGrowthYoy: '%', revenueGrowth: '%', earningsGrowth: '%', dividendYield: '%', netDebtEbitda: 'x', evEbitda: 'x', pe: 'x', pb: 'x', debtToEquity: 'x' };
+  const API_DENOM = { roe: 'returnOnEquity da API (brapi/Yahoo): base/periodo nao informados; NAO e o ROE LTM do release', marginNetUnspecified: 'denominador nao informado (consolidado x segmento)', marginEbitdaUnspecified: 'denominador nao informado (consolidado x segmento)' };
+  const PUBLIC_FIELD_NAMES = { consolidatedNetMargin: 'marginNetConsolidated', consolidatedEbitdaMargin: 'marginEbitdaConsolidated', rentalEbitdaMargin: 'marginEbitdaRental', usedCarsEbitdaMargin: 'marginEbitdaUsedCars', rentalNetMargin: 'marginNetRental' };
   const LEGACY_API_MAP = { pl: 'pe', pvp: 'pb', ev_ebitda: 'evEbitda', roe: 'roe', roa: 'roa', margem_liquida: 'marginNetUnspecified', margem_ebitda: 'marginEbitdaUnspecified', dy: 'dividendYield', divida_pl: 'debtToEquity', crescimento_receita: 'revenueGrowth', crescimento_lucro: 'earningsGrowth' };
   // origem: URL de CVM/B3/RI => primaria (heuristica por host); qualquer outra => WEB_SECONDARY. A alegacao do LLM NAO promove fonte.
   function classifySourceType(url) {
@@ -648,17 +651,18 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   function fundField(value, o) {
     o = o || {}; const v = num(value), st = o.sourceType || 'UNKNOWN', period = o.period ? String(o.period) : null, source = o.source ? String(o.source) : null;
     const status = v === null ? 'MISSING' : (PRIMARY_TYPES.indexOf(st) >= 0 && period && source) ? 'VERIFIED_PRIMARY' : 'SECONDARY_UNVERIFIED';
-    return { value: v, unit: o.unit || null, period, source, sourceType: st, verified: status === 'VERIFIED_PRIMARY', status };
+    return { value: v, unit: o.unit || null, period, source, sourceType: st, denominator: o.denominator ? String(o.denominator) : null, verified: status === 'VERIFIED_PRIMARY', status };
   }
   function fundFromLegacyApi(fun) {
     const out = {}; if (!fun) return out;
-    Object.keys(LEGACY_API_MAP).forEach(k => { if (num(fun[k]) !== null) { const ck = LEGACY_API_MAP[k]; out[ck] = fundField(fun[k], { unit: FUND_CANON[ck], period: null, source: fun.fonte || 'API', sourceType: 'API' }); } });
+    Object.keys(LEGACY_API_MAP).forEach(k => { if (num(fun[k]) !== null) { const ck = LEGACY_API_MAP[k]; out[ck] = fundField(fun[k], { unit: FUND_CANON[ck], period: null, source: fun.fonte || 'API', sourceType: 'API', denominator: API_DENOM[ck] || 'base nao informada pela API (trailing, nao verificada)' }); } });
     return out;
   }
   // raw.fields = { nome: { value, unit, period, source_url } }
   function fundFromWeb(raw) {
     const out = {}, f = raw && raw.fields; if (!f || typeof f !== 'object') return out;
-    Object.keys(FUND_CANON).forEach(k => { const x = f[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url); out[k] = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_SECONDARY' : st }); });
+    const src = Object.assign({}, f); Object.keys(PUBLIC_FIELD_NAMES).forEach(pk => { if (src[pk] && !src[PUBLIC_FIELD_NAMES[pk]]) src[PUBLIC_FIELD_NAMES[pk]] = src[pk]; });
+    Object.keys(FUND_CANON).forEach(k => { const x = src[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url); out[k] = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_SECONDARY' : st, denominator: x.denominator }); });
     return out;
   }
   const usableField = (f) => !!f && f.value !== null && (STATUS_WEIGHT[f.status] || 0) > 0;
@@ -673,7 +677,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       const prim = cands.filter(f => f.status === 'VERIFIED_PRIMARY');
       if (prim.length) {
         const ch = prim[0]; out[k] = ch;
-        cands.forEach(o => { if (o !== ch && !fundClose(ch.value, o.value)) conflicts.push({ field: k, primaryValue: ch.value, primarySource: ch.sourceType, primaryPeriod: ch.period, rejectedValue: o.value, rejectedSource: o.sourceType, rejectedPeriod: o.period, resolution: o.status === 'VERIFIED_PRIMARY' ? 'PRIMARY_VS_PRIMARY_FIRST_KEPT' : 'PRIMARY_SOURCE_WINS' }); });
+        cands.forEach(o => { if (o !== ch && !fundClose(ch.value, o.value)) conflicts.push({ field: k, primaryValue: ch.value, primarySource: ch.sourceType, primaryPeriod: ch.period, rejectedValue: o.value, rejectedSource: o.sourceType, rejectedSourceDetail: o.source, rejectedPeriod: o.period, rejectedDenominator: o.denominator, primarySourceDetail: ch.source, primaryDenominator: ch.denominator, resolution: o.status === 'VERIFIED_PRIMARY' ? 'PRIMARY_VS_PRIMARY_FIRST_KEPT' : 'PRIMARY_SOURCE_WINS' }); });
       } else {
         const first = cands[0];
         if (cands.some(o => !fundClose(first.value, o.value))) {
@@ -710,8 +714,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     add('roe', v => v >= 15 ? 75 : v >= 10 ? 60 : v >= 6 ? 40 : 25);
     add('netDebtEbitda', v => v <= 2 ? 80 : v <= 3 ? 65 : v <= 4 ? 45 : 25);
     if (!usableField(f.netDebtEbitda)) add('debtToEquity', v => v <= 1 ? 75 : v <= 2 ? 55 : 30);
-    add('marginNetConsolidated', v => v >= 8 ? 70 : v >= 4 ? 55 : v >= 2 ? 40 : 25);
-    add('marginEbitdaConsolidated', v => model === 'LOCADORA' ? (v >= 40 ? 70 : v >= 30 ? 55 : 40) : (v >= 25 ? 65 : v >= 12 ? 55 : 40));
+    // margens NAO pontuam por limiar absoluto: sem benchmark (historico, pares, YoY/QoQ) nao ha como classificar
     add('revenueGrowthYoy', v => v >= 15 ? 75 : v >= 5 ? 60 : v >= 0 ? 45 : 30);
     if (!comps.length) return { score: null, components: [] };
     const w = comps.reduce((a, x) => a + x.weight, 0);
@@ -735,6 +738,40 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const pr = MACRO_MODELS[model] || null, dollar = !!(geo && geo.foreignCurrencyDebtExposure === true);
     const dollarRule = dollar ? 'DOLAR: relevante SOMENTE pela exposicao financeira comprovada (divida em moeda estrangeira), nao por operacao global.' : 'DOLAR: sem exposicao financeira em moeda estrangeira comprovada; nao tratar o cambio como fator central e nao alegar operacao global.';
     return { model, priorities: pr, dollarRelevant: dollar, dollarRule, text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. ' + dollarRule : '' };
+  }
+
+  // ---------- alvo x resistencia ----------
+  // tolerancia: max(2 ticks de R$0,01, 0,5% da resistencia). Compara em centavos (sem erro de ponto flutuante).
+  function targetResistance(target, resistance) {
+    const t = num(target), r = num(resistance);
+    if (t === null || r === null || r <= 0) return { relation: 'UNKNOWN', distanceAbs: null, tolerance: null, needsBreakout: null, text: 'relacao alvo x resistencia indisponivel' };
+    const tc = Math.round(t * 100), rc = Math.round(r * 100), tolC = Math.max(2, Math.round(rc * 0.005)), d = tc - rc, dAbs = Math.abs(d) / 100, f = (v) => 'R$' + v.toFixed(2).replace('.', ',');
+    let relation, text, needsBreakout;
+    if (d === 0) { relation = 'TARGET_AT_RESISTANCE'; needsBreakout = false; text = 'Alvo coincide com a resistencia principal (' + f(r) + '); upside adicional acima do alvo exige rompimento.'; }
+    else if (d < 0 && -d <= tolC) { relation = 'TARGET_AT_OR_JUST_BELOW_RESISTANCE'; needsBreakout = false; text = 'Alvo praticamente coincide com a resistencia principal (' + f(dAbs) + ' abaixo); upside adicional acima do alvo exige rompimento.'; }
+    else if (d > 0 && d <= tolC) { relation = 'TARGET_AT_OR_JUST_ABOVE_RESISTANCE'; needsBreakout = true; text = 'Alvo ' + f(dAbs) + ' acima da resistencia (' + f(r) + '), dentro da tolerancia: o alvo exige rompimento marginal da resistencia.'; }
+    else if (d < 0) { relation = 'TARGET_BELOW_RESISTANCE'; needsBreakout = false; text = 'Alvo esta ' + f(dAbs) + ' abaixo da resistencia (' + f(r) + '); nao exige rompimento.'; }
+    else { relation = 'TARGET_ABOVE_RESISTANCE'; needsBreakout = true; text = 'Alvo esta ' + f(dAbs) + ' acima da resistencia (' + f(r) + '); o alvo exige rompimento confirmado da resistencia.'; }
+    return { relation, distanceAbs: dAbs, signedDistance: d / 100, tolerance: tolC / 100, needsBreakout, text };
+  }
+  // avaliacao de margem SEM rotulo absoluto ("critica"): so com benchmark (historico proprio, pares ou tendencia) ha comparacao
+  function assessMargin(value, label, bench) {
+    const v = num(value), nm = label || 'MARGEM', b = bench || {};
+    if (v === null) return { status: 'UNKNOWN', text: nm + ' indisponivel' };
+    const fv = v.toFixed(1).replace('.', ',') + '%', parts = [];
+    const own = num(b.companyHistoryMedian), peers = num(b.peerMedian), yoy = num(b.yoyDeltaPp), qoq = num(b.qoqDeltaPp);
+    if (own === null && peers === null && yoy === null && qoq === null) return { status: 'NO_BENCHMARK', text: nm + ' ' + fv + ' — ' + (v < 5 ? 'baixa' : v < 15 ? 'moderada' : 'elevada') + ' em termos absolutos; avaliar no contexto setorial.' };
+    const cmp = (x, ref, w) => { const d = x - ref; parts.push((Math.abs(d) < 1 ? 'em linha com ' : d < 0 ? 'abaixo de ' : 'acima de ') + w + ' (' + ref.toFixed(1).replace('.', ',') + '%)'); };
+    if (own !== null) cmp(v, own, 'a mediana historica da empresa'); if (peers !== null) cmp(v, peers, 'a mediana dos pares');
+    if (yoy !== null) parts.push('variacao YoY ' + (yoy >= 0 ? '+' : '') + yoy.toFixed(1).replace('.', ',') + ' p.p.'); if (qoq !== null) parts.push('variacao QoQ ' + (qoq >= 0 ? '+' : '') + qoq.toFixed(1).replace('.', ',') + ' p.p.');
+    return { status: 'BENCHMARKED', text: nm + ' ' + fv + ' — ' + parts.join('; ') + '.' };
+  }
+  // linhas de exibicao do card de fundamentos: 100% a partir dos campos validados (nunca do texto do LLM)
+  function fundamentalsDisplay(fields, assessBench) {
+    const f = fields || {}, ok = (k) => f[k] && f[k].value !== null && (STATUS_WEIGHT[f[k].status] || 0) > 0;
+    const fmt = (k, suf) => ok(k) ? String(f[k].value).replace('.', ',') + suf + ' (' + (f[k].period || 'periodo n/d') + ' · ' + f[k].sourceType + (f[k].verified ? '' : ' · nao verificado') + ')' : '--';
+    const mg = ok('marginNetConsolidated') ? assessMargin(f.marginNetConsolidated.value, 'MARGEM LIQUIDA CONSOLIDADA', assessBench) : null;
+    return { pl: fmt('pe', 'x'), roe: fmt('roe', '%'), dy: fmt('dividendYield', '%'), mg: mg ? mg.text + ' (' + (f.marginNetConsolidated.period || '') + ')' : '--', div: fmt('netDebtEbitda', 'x'), cr: fmt('revenueGrowthYoy', '%') };
   }
 
   // ---------- estruturas por horizonte (compatibilidade dos testes da primeira rodada) ----------
@@ -825,6 +862,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       reward30Abs: g.reward30Abs, upside30dPct: g.upside30Pct, rewardRisk30d: g.rr30,
       priceVsMm9: priceVsMA(g.price, m.mm9), priceVsMm21: priceVsMA(g.price, m.mm21),
       priceVsMm50: priceVsMA(g.price, m.mm50), priceVsMm200: priceVsMA(g.price, m.mm200),
+      targetResistance: targetResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
       upsideToResistancePct: (g.price > 0 && num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia) !== null) ? upsidePct(g.price, ind.suporte_resistencia.resistencia) : null,
       mmStack: st.stack, trendShort: tr.trendShort, trendMedium: tr.trendMedium, trendLong: tr.trendLong, trendRegime: tr.trendRegime,
       volume: classifyVolume(ind.indicadores && ind.indicadores.volume && ind.indicadores.volume.ratio, { intraday: o.intraday === undefined ? isB3Session(new Date()) : !!o.intraday }),
@@ -871,8 +909,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + 'TARGET_30D=' + f(g.target30d) + ' | UPSIDE_30D=' + fmtPct(g.upside30dPct) + ' | RR_30D=' + fmtRewardRisk(g.rewardRisk30d) + '\n'
       + 'PRICE_VS_MM9=' + g.priceVsMm9 + ' | PRICE_VS_MM21=' + g.priceVsMm21 + ' | PRICE_VS_MM50=' + g.priceVsMm50 + ' | PRICE_VS_MM200=' + g.priceVsMm200 + '\n'
       + 'MM_STACK=' + g.mmStack + ' | INTEGRIDADE=' + g.integrityStatus + '\n'
+      + 'ALVO_X_RESISTENCIA=' + g.targetResistance.relation + ' | ' + g.targetResistance.text + '\n'
       + 'TREND_SHORT=' + g.trendShort + ' | TREND_MEDIUM=' + g.trendMedium + ' | TREND_LONG=' + g.trendLong + ' | TREND_REGIME=' + g.trendRegime + '\n'
-      + 'VOLUME=' + g.volume.label + (g.volume.ratio !== null ? ' (' + g.volume.ratio.toFixed(2) + 'x)' : '') + ' | Volume e fator de CONFIRMACAO, nunca veto: NAO use "red flag" para volume.\n'
+      + 'VOLUME=' + g.volume.label + (g.volume.ratio !== null ? ' (' + g.volume.ratio.toFixed(2) + 'x)' : '') + ' | Volume e fator de CONFIRMACAO, nunca veto: NAO use "red flag" para volume.' + (g.volume.info ? ' ' + g.volume.info : '') + '\n'
       + 'ABOVE = preco acima da media; BELOW = abaixo; UNKNOWN = dado indisponivel (nao comente).\n'
       + '=== FIM VALORES OFICIAIS ===\n';
   }
@@ -949,6 +988,15 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (/instituciona\w*\s+(?:est[aá]\s+)?(?:comprand|acumulan)|smart\s*money\s+(?:est[aá]\s+)?(?:comprand|acumulan)|grandes?\s+players?\s+(?:est[aá]\s+)?comprand/i.test(t)) out.push({ severity: 'WARN', issue: 'Afirmacao de fluxo institucional nao comprovada pelos dados disponiveis' });
     if (/red\s*flag[^.!?]{0,80}(?:volume|liquidez)|(?:volume|liquidez)[^.!?]{0,80}red\s*flag/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume nao e veto: "red flag" para volume e proibido (fator de confirmacao)' });
     if (/opera[cç][õo]es?\s+globais|opera[cç][aã]o\s+global|presen[cç]a\s+global|receitas?\s+em\s+m[uú]ltiplas\s+moedas/i.test(t) && !(g.geography && g.geography.foreignRevenueExposure === 'EVIDENCED')) out.push({ severity: 'BLOCK', issue: 'Afirmacao de operacao global/receita em multiplas moedas sem evidencia de receita no exterior' });
+    const tr = g.targetResistance;
+    if (tr && tr.relation !== 'UNKNOWN') {
+      // 'upside adicional acima do alvo exige rompimento' e correto (e o texto padrao); so o ALVO em si nao pode exigir rompimento se esta abaixo/na resistencia
+      if (/(?:alvo|target)[^.!?]{0,60}exige\s+(?:o\s+|um\s+)?rompimento/i.test(t.replace(/(?:upside|potencial)[^.!?]*?exige\s+(?:o\s+|um\s+)?rompimento/gi, '')) && !tr.needsBreakout) out.push({ severity: 'BLOCK', issue: 'Texto diz que o alvo exige rompimento mas relation=' + tr.relation });
+      const sd = /(?:alvo|target)[^.!?]{0,80}?R\$\s*(\d+(?:[.,]\d+)?)\s+(acima|abaixo)\s+da\s+resist/i.exec(t);
+      if (sd && ((sd[2].toLowerCase() === 'acima' && tr.signedDistance < 0) || (sd[2].toLowerCase() === 'abaixo' && tr.signedDistance > 0))) out.push({ severity: 'BLOCK', issue: 'Sinal da distancia alvo x resistencia invertido (' + sd[2] + ') vs relation=' + tr.relation });
+    }
+    if (/margem[^.!?]{0,80}cr[ií]tic[ao]|cr[ií]tic[ao][^.!?]{0,40}margem/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Margem nao pode ser classificada como "critica" sem benchmark' });
+    if (g.volume && g.volume.usable === false && /volume[^.!?]{0,60}(?:\b(?:fraco|abaixo da m[eé]dia|normal|forte|muito forte)\b)/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume intraday nao normalizado nao pode ser classificado (fraco/normal/forte)' });
     if (g.trendRegime && g.trendRegime !== 'UNKNOWN' && g.trendRegime !== 'MIXED' && /tend[eê]ncia\s+(?:de\s+)?(?:curto\s+prazo\s+)?lateral/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz tendencia lateral mas trend_regime=' + g.trendRegime });
     return { ok: out.filter(x => x.severity === 'BLOCK').length === 0, issues: out };
   }
@@ -1016,7 +1064,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, targetResistance, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -1118,7 +1166,7 @@ let quaseAprovadosTravas = [];
 let ibovHistRecenteGlobal = null; // debug: historico ibovespa para calcForcaRelativa
 
 const FUND_LABELS = { revenue:"Receita liquida", ebitda:"EBITDA", ebit:"EBIT", netIncome:"Lucro liquido", netDebt:"Divida liquida", freeCashFlow:"Fluxo de caixa",
-  marginNetConsolidated:"Margem liquida CONSOLIDADA", marginNetRental:"Margem liquida RENTAL", marginEbitdaConsolidated:"Margem EBITDA CONSOLIDADA", marginEbitdaRental:"Margem EBITDA RENTAL",
+  marginNetConsolidated:"Margem liquida CONSOLIDADA", marginNetRental:"Margem liquida RENTAL", marginEbitdaConsolidated:"Margem EBITDA CONSOLIDADA", marginEbitdaRental:"Margem EBITDA RENTAL (locacao)", marginEbitdaUsedCars:"Margem EBITDA USADOS",
   marginNetUnspecified:"Margem liquida (denominador NAO especificado)", marginEbitdaUnspecified:"Margem EBITDA (denominador NAO especificado)",
   roic:"ROIC", roe:"ROE", roa:"ROA", revenueGrowthYoy:"Cresc. receita YoY", revenueGrowth:"Cresc. receita (periodo n/d)", earningsGrowth:"Cresc. lucro (periodo n/d)", dividendYield:"DY",
   netDebtEbitda:"Divida liquida/EBITDA", evEbitda:"EV/EBITDA", pe:"P/L", pb:"P/VP", debtToEquity:"Div/PL" };
@@ -1132,7 +1180,7 @@ function buildFundamentalsContext(res, cov, model, extra) {
   const conf = (res.conflicts||[]).map(x => "- CONFLITO "+x.field+": "+(x.resolution==="SECONDARY_CONFLICT_EXCLUDED" ? "fontes secundarias divergentes -> campo EXCLUIDO (sem fonte primaria)" : "valor de fonte "+x.rejectedSource+" divergia da fonte primaria "+x.primarySource+" ("+x.primaryPeriod+") -> "+x.resolution+" (valor divergente descartado)")).join("\n");
   const errs = (res.errors||[]).map(e => "- FUNDAMENTAL_INTEGRITY_ERROR "+e.field+": "+(e.detail || ("valor externo incompativel com "+e.numerator+"/receita liquida - DESCARTADO; use a margem calculada acima"))).join("\n");
   return "\n--- DADOS FUNDAMENTALISTAS (validados; fonte primaria RI/CVM/B3 vence) ---\n"+hdr+(extra||"")+lines.join("\n")+"\n"+(conf?conf+"\n":"")+(errs?errs+"\n":"")
-    + "REGRAS: use SOMENTE estes valores; nao cite valores descartados/em conflito; margens de denominadores distintos (consolidada x rental) NUNCA se misturam; nao misture periodos.\n";
+    + "REGRAS: use SOMENTE estes valores; nao cite valores descartados/em conflito; margens de denominadores distintos (consolidada x rental x usados) NUNCA se misturam; nao misture periodos. NAO classifique margem como critica/boa/ruim sem benchmark (historico da empresa, pares, YoY/QoQ): diga apenas 'baixa/moderada/elevada em termos absolutos; avaliar no contexto setorial'. O campo JSON 'fun' sera preenchido pelo sistema: deixe-o vazio.\n";
 }
 
 function destroyCharts() {
@@ -2397,7 +2445,7 @@ function calcMedoGanancia(ibov, indicadoresObj, aprovados, total) {
   }
 
   // 4. Volume vs media (peso 20%)
-  if (indicadoresObj && Object.keys(indicadoresObj).length > 0) {
+  if (!AtlasCore.isB3Session(new Date()) && indicadoresObj && Object.keys(indicadoresObj).length > 0) { // intraday: volume parcial nao entra (so RVOL EOD)
     const volRatios = Object.values(indicadoresObj)
       .map(ind => ind?.indicadores?.volume?.ratio)
       .filter(v => v != null);
@@ -2496,9 +2544,9 @@ INTERPRETACAO DO RSI (obrigatoria):
 - NUNCA descrever RSI 67-70 como simplesmente "neutro com espaco para subir"
 
 INTERPRETACAO DE ALVO vs RESISTENCIA (obrigatoria):
-- Se alvo 15D ACIMA da resistencia tecnica: OBRIGATORIO informar "alvo exige rompimento previo da resistencia em R$X"
-- NUNCA dizer que um alvo acima da resistencia "respeita" ou "nao rompe" a resistencia - isso e factualmente incorreto
-- Alvo abaixo da resistencia: ok, informar distancia ate a resistencia
+- Use SOMENTE a relacao oficial ALVO_X_RESISTENCIA (bloco VALORES OFICIAIS) e reproduza seu texto. "Exige rompimento" so se TARGET_ABOVE_RESISTANCE ou TARGET_AT_OR_JUST_ABOVE_RESISTANCE.
+- Alvo abaixo/na resistencia (TARGET_BELOW / AT / AT_OR_JUST_BELOW): NUNCA diga que o alvo exige rompimento; apenas o upside ADICIONAL acima do alvo exige rompimento.
+- Distancia alvo x resistencia: "abaixo" quando alvo < resistencia, "acima" quando alvo > resistencia (nunca inverta o sinal)
 
 INTERPRETACAO DE FUNDAMENTOS COM DADOS INCOMPLETOS:
 - Se houver dados fundamentalistas disponiveis (P/L, ROE, DY, margem, etc): usar o que existe e reduzir confianca proporcionalmente
@@ -2560,8 +2608,8 @@ NUNCA escrever "saida institucional confirmada" ou "institucional comprando" bas
 Use: "indicador sugere fluxo fraco/forte - nao e confirmacao direta de fluxo institucional".
 
 REGRA 4 - ALVO vs RESISTENCIA (validacao obrigatoria):
-Se alvo > resistencia -> OBRIGATORIO escrever "alvo exige rompimento confirmado acima de R$X"
-NUNCA dizer que alvo acima da resistencia "respeita" ou "esta dentro" da resistencia.
+Use SOMENTE a relacao oficial ALVO_X_RESISTENCIA (TARGET_BELOW / AT / AT_OR_JUST_BELOW / AT_OR_JUST_ABOVE / ABOVE). "Alvo exige rompimento" somente se o alvo estiver acima da resistencia; com alvo abaixo ou praticamente na resistencia, diga "alvo praticamente coincide com a resistencia; upside adicional acima do alvo exige rompimento".
+NUNCA inverta o sinal da distancia (alvo abaixo da resistencia = "abaixo").
 
 REGRA 5 - FUNDAMENTOS COM DADOS INCOMPLETOS:
 Se dados fundamentalistas estiverem parcialmente indisponiveis:
@@ -2603,7 +2651,7 @@ function detectarSetupReversao(ind) {
     rsi_extremo: rsi !== null && rsi < 25,
     bollinger_abaixo: pctB !== null && pctB < 0,
     bollinger_extremo: pctB !== null && pctB < -1,
-    volume_confirmando: volRatio !== null && volRatio >= 1.2,
+    volume_confirmando: volRatio !== null && volRatio >= 1.2 && !AtlasCore.isB3Session(new Date()), // intraday nao normalizado nao confirma nem nega
     proximo_suporte: distSuporteP !== null && distSuporteP < 5,
   };
 
@@ -2713,7 +2761,7 @@ function buildIndicatorsContext(ind, geometry) {
     + "\nMEDIAS: MM9="+i.medias?.mm9+" MM21="+i.medias?.mm21+" MM50="+i.medias?.mm50+" MM200="+i.medias?.mm200+"\n"
     + "\nBOLLINGER: "+i.bollinger?.position+" | %B="+i.bollinger?.pctB+" | Squeeze: "+i.bollinger?.squeeze+"\n"
     + "VWAP: "+i.vwap?.sinal+" | Dif: "+i.vwap?.diferenca_pct+"%\n"
-    + "VOLUME: "+(geo.volume?.usable ? geo.volume.label+" ("+geo.volume.ratio.toFixed(2)+"x media)" : geo.volume?.label)+" (fator de confirmacao, NUNCA veto; proibido 'red flag' por volume) | ATR: "+i.atr+"\n"
+    + "VOLUME: "+(geo.volume?.usable ? geo.volume.label+" ("+geo.volume.ratio.toFixed(2)+"x media)" : geo.volume?.label+(geo.volume?.info ? " - "+geo.volume.info : "")+" NAO classifique este volume (fraco/normal/forte) nem o use em direcao; so cite que nao esta normalizado.")+" (fator de confirmacao, NUNCA veto; proibido 'red flag' por volume) | ATR: "+i.atr+"\n"
     + (i.volume?.dado_suspeito ? "[!] DADO DE VOLUME SUSPEITO: ratio "+i.volume?.ratio+"x e anormalmente baixo para este ativo. Provavel erro do Yahoo Finance. NAO reprove por volume - confirme na B3 antes de usar.\n" : "")
     + (i.vwap ? "\nVWAP: "+i.vwap?.sinal+" | Dif: "+i.vwap?.diferenca_pct+"%\n"
       + (()=>{ const _v = AtlasCore.num(i.vwap?.diferenca_pct); return _v === null ? "INTERPRETACAO_VWAP: INDISPONIVEL (nao comente). " : "INTERPRETACAO_VWAP (obrigatoria): preco esta "+(_v>=0?"ACIMA":"ABAIXO")+" da VWAP em "+Math.abs(_v).toFixed(2)+"%. "; })()
@@ -2754,7 +2802,7 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
   return buildAtlasContext()+ibovCtxAnalise+usdCtxAnalise+"\n\nMODO: ANALISE\nATIVO: "+ticker+"\n"+pi+avisoH+"\n\n"+indCtx+funCtx+regraAlvo+"\n\nREGRAS DOS 5 SISTEMAS (obrigatorio):\n"
     + "- TECNICO: indicadores tecnicos (tendencia, medias, RSI, MACD, Bollinger, volume)\n"
     + "- PRICE ACTION: padroes de preco, VWAP, Smart Money (com ressalva de ser indireto), candles\n"
-    + "- FUNDAMENTOS: avalie conforme o MODELO e a COBERTURA informados no bloco de dados. NAO exija P/L, DY ou ROA de toda empresa (para LOCADORA priorize DL/EBITDA, ROIC, EBITDA, margens, crescimento, fluxo de caixa; DY ausente NAO e dado incompleto). Se COBERTURA=INSUFFICIENT: v='AGUARDA' e r='Fundamentos insuficientes - score nao calculado'. PROIBIDO atribuir score/nota 50 por falta de dados. Dados marcados WEB_SEARCH sao nao verificados.\n"
+    + "- FUNDAMENTOS: nao rotule margem como critica sem benchmark; avalie conforme o MODELO e a COBERTURA informados no bloco de dados. NAO exija P/L, DY ou ROA de toda empresa (para LOCADORA priorize DL/EBITDA, ROIC, EBITDA, margens, crescimento, fluxo de caixa; DY ausente NAO e dado incompleto). Se COBERTURA=INSUFFICIENT: v='AGUARDA' e r='Fundamentos insuficientes - score nao calculado'. PROIBIDO atribuir score/nota 50 por falta de dados. Dados marcados WEB_SEARCH sao nao verificados.\n"
     + "- MACRO: "+(fctx && fctx.macro && fctx.macro.priorities ? "use a lista de MACRO SETORIAL (prioridade: "+fctx.macro.priorities.join(", ")+"). "+fctx.macro.dollarRule : "contexto macro (juros, cambio, Ibovespa, setor)")+"\n"
     + "- NOTICIAS: EXCLUSIVAMENTE fatos externos reais - resultados, dividendos, guidance, aquisicoes, mudanca de CEO, regulacao, rating. Use o bloco EVENT_INVESTIGATION quando existir (resultado oficial; nao o contradiga): cite os eventos INDIVIDUALMENTE com categoria, sem funde-los em um unico evento misto. SOMENTE se NAO houve gatilho de movimento atipico E nada foi encontrado: v='SEM_CATALISADOR'. Com gatilho acionado, SEM_CATALISADOR e PROIBIDO. PROIBIDO usar RSI, MFI, Smart Money, MACD ou qualquer indicador tecnico neste campo.\n"
     + "\nCAMPOS DO JSON:\n- prev[].d: numero de dias | prev[].c: confianca (0-100). NAO preencha prev[].a nem prev[].u (preenchidos pelo sistema).\n\nRetorne APENAS JSON:\n{\"ticker\":\""+ticker+"\",\"nome\":\"\",\"setor\":\"\",\"mercado\":\"\",\"preco\":\"\",\"variacao_hoje\":\"\",\"sinal\":\"COMPRA\",\"forca\":8,\"score\":75,\"confianca\":78,\"prazo_recomendado\":15,\"prev\":[{\"d\":7,\"c\":70},{\"d\":15,\"c\":62},{\"d\":30,\"c\":54}],\"sis\":{\"tec\":{\"v\":\"COMPRA\",\"s\":78,\"r\":\"\"},\"pa\":{\"v\":\"COMPRA\",\"s\":72,\"r\":\"\"},\"fun\":{\"v\":\"COMPRA\",\"s\":80,\"r\":\"\"},\"mac\":{\"v\":\"COMPRA\",\"s\":65,\"r\":\"\"},\"not\":{\"v\":\"COMPRA\",\"s\":70,\"r\":\"\"}},\"trav\":{\"rr\":true,\"vol\":true,\"rsi\":true,\"idx\":true,\"evt\":true,\"conc\":true,\"atr\":true},\"tec\":{\"tend\":\"\",\"rsi\":\"\",\"macd\":\"\",\"mm\":\"\",\"bol\":\"\",\"volume\":\"\",\"sup\":\"\",\"res\":\"\",\"candle\":\"\"},\"fun\":{\"pl\":\"\",\"roe\":\"\",\"mg\":\"\",\"dy\":\"\"},\"cen\":{\"oti\":{\"d\":\"\",\"p\":30},\"bas\":{\"d\":\"\",\"p\":50},\"pes\":{\"d\":\"\",\"p\":20}},\"cat\":[],\"ris\":[],\"ok\":true,\"just\":\"\",\"res\":\"\"}";
@@ -2768,7 +2816,7 @@ function buildRadarPrompt(candidatos, quotes, indicadoresRadar, emObservacao, re
     const tr = resultadosTravas?.[t];
     const ind = indicadoresRadar[t];
     const rsi = ind?.indicadores?.rsi?.rsi_ponderado;
-    const vol = ind?.indicadores?.volume?.status;
+    const vol = AtlasCore.isB3Session(new Date()) ? "VOLUME_INTRADAY_UNNORMALIZED" : ind?.indicadores?.volume?.status;
     const conf = ind?.confluencia?.score;
     const sm = ind?.smart_money?.score;
     // geometria canonica vinda de calcTravas (mesmo objeto da trava): nada recalculado aqui
@@ -3109,6 +3157,7 @@ async function analyze(tickerOverride) {
     const extraFun = "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
     const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + extra, geometry, ticker);
     AtlasCore.applyEventToSis(data, ev);
+    data.fun = AtlasCore.fundamentalsDisplay(fres.fields); // card de fundamentos 100% dos campos validados (o LLM nao preenche numeros)
     data.fundamentalCoverage = fcov; data.fundamentalScore = fscore.score; data.fundamentalFields = fres.fields; data.fundamentalIntegrity = { errors: fres.errors, conflicts: fres.conflicts }; data.geography = geography; data.macroItems = macroItems;
     if (!fcov.scoreAllowed) { data.sis = data.sis || {}; data.sis.fun = Object.assign({}, data.sis.fun, { v: "AGUARDA", r: "Fundamentos INSUFICIENTES (cobertura "+fcov.coveragePct+"%, ponderada "+fcov.weightedCoveragePct+"%, modelo "+fcov.model+") - score nao calculado. Ausentes: "+fcov.groupsMissing.join(", ") }); }
     else if (data.sis && data.sis.fun) { data.sis.fun.r = (data.sis.fun.r||"") + " | Fonte: "+fcov.dataQuality+" | score "+fscore.score+(fres.errors.length?" | "+fres.errors.length+" FUNDAMENTAL_INTEGRITY_ERROR (valores descartados)":""); }
@@ -3378,7 +3427,7 @@ function renderResult(d, quote, indicators, geometry) {
       ["RSI POND.", indicators.indicadores?.rsi?.rsi_ponderado, indicators.indicadores?.rsi?.zona==="SOBRECOMPRADO"?"var(--red)":indicators.indicadores?.rsi?.zona==="SOBREVENDIDO"?"var(--green)":"var(--yellow)"],
       ["REGIME", geo.trendRegime, /UPTREND|PULLBACK_IN_UPTREND/.test(geo.trendRegime||"")?"var(--green)":/DOWNTREND|CORRECTION/.test(geo.trendRegime||"")?"var(--red)":"var(--yellow)"],
       ["MACD", indicators.indicadores?.macd?.trend, indicators.indicadores?.macd?.trend==="ALTA"?"var(--green)":"var(--red)"],
-      ["VOLUME", indicators.indicadores?.volume?.status, "var(--sub)"],
+      ["VOLUME", geo.volume.usable ? geo.volume.label+" ("+geo.volume.ratio.toFixed(2)+"x)" : geo.volume.label, "var(--sub)"],
       ["MM9", indicators.indicadores?.medias?.mm9, "var(--sub)"],
       ["MM50", indicators.indicadores?.medias?.mm50, "var(--sub)"],
       ["SUP.", indicators.suporte_resistencia?.suporte, "var(--green)"],
@@ -3871,7 +3920,7 @@ function renderMonitorSection() {
       const _dg = AtlasCore.distanceToTargetPct(precoAtual, m.gatilho);
       const distGatilho = _dg === null ? null : _dg.toFixed(2);
       const volAtual = indicadoresRadar[m.ticker]?.indicadores?.volume?.ratio;
-      const volOk = volAtual && volAtual >= m.vol_min;
+      const volOk = AtlasCore.isB3Session(new Date()) ? true : (volAtual && volAtual >= m.vol_min); // intraday: volume bruto nao vira trava
       const precoOk = precoAtual && precoAtual >= m.gatilho;
       const gatilhoAtivo = precoOk && volOk;
 
@@ -5881,9 +5930,9 @@ async function investigateEvent(ticker, setor, trig) {
 // Fundamentos: fonte primaria (RI/CVM/B3) tem prioridade absoluta. 1a passada SO primarias; 2a (secundaria) so se faltar muito.
 // Retorna { sets:[mapas de campos com metadata], geography } ou null. A classificacao da fonte e feita pelo nucleo a partir da URL.
 async function fundamentalFallback(ticker, setor) {
-  const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRental":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
+  const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRental":{...},"marginEbitdaUsedCars":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
   const geo = '"geography":{"operationalPresence":"Brazil|global|mixed|unknown","internationalDebt":true,"foreignRevenuePct":null,"foreignRevenueEvidence":"url ou vazio"}';
-  const common = " Cada campo = {value, unit, period, source_url}; dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
+  const common = " Cada campo = {value, unit, period, source_url, denominator} (denominator = base do indice, ex.: 'lucro liquido LTM / patrimonio liquido medio'; ROE e ROIC devem ser os LTM do release, nao anualizacao do trimestre); dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
   const p1 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Busque SOMENTE fontes PRIMARIAS: o release de resultados / central de resultados do ULTIMO trimestre no site de Relacoes com Investidores (RI) da companhia, e o ITR/DFP na CVM (rad.cvm.gov.br) ou B3. NAO use portais, blogs ou agregadores."+common;
   const p2 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Fontes primarias nao trouxeram dados suficientes. Busque fontes secundarias confiaveis (consenso, portais financeiros) para os campos ainda ausentes; informe sempre a URL e o periodo."+common;
   const sets = []; let geography = null, any = false;
