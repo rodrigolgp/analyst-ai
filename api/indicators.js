@@ -1,6 +1,6 @@
 
 // B3 aberta (10h-17h BRT, seg-sex): volume parcial NAO normalizado por horario nao entra no score
-function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<=17; }
+function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<18.5; } // 10:00-18:30 BRT: regular+call+after; volume do dia so consolida depois
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -250,7 +250,7 @@ export default async function handler(req, res) {
       else if (candle&&candle.bias==="BAIXA"){sinais.push("CANDLE_"+candle.pattern);pontosBaixa+=Math.round(candle.confianca/25);}
       const total=pontosAlta+pontosBaixa;
       const score=total>0?Math.round((pontosAlta/total)*100):50;
-      const direcao=score>=65?"COMPRA_FORTE":score>=55?"COMPRA":score<=35?"VENDA_FORTE":score<=45?"VENDA":"NEUTRO";
+      const bias=score>=55?"ALTA":score<=45?"BAIXA":"NEUTRA", st=Math.abs(score-50)*2, nivel=st<20?"FRACO":st<45?"MODERADO":st<70?"FORTE":"MUITO_FORTE"; const direcao=nivel+"_"+bias; // subscore de FORCA, nao e decisao operacional
       return {
         score,direcao,pontos_alta:pontosAlta,pontos_baixa:pontosBaixa,
         sinais_confirmadores:sinais.filter(s=>s.includes("ALTA")||s.includes("COMPRA")||s.includes("SQUEEZE")||s.includes("ACIMA")),
