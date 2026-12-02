@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.5.0';
+  const ENGINE_SCHEMA_VERSION = '1.6.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -481,8 +481,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   // ---------- volume ----------
-  // sessao regular da B3 (10h-17h, seg-sex) no relogio local do usuario (BRT)
-  const isB3Session = (d) => { const h = d.getHours() + d.getMinutes() / 60, w = d.getDay(); return w >= 1 && w <= 5 && h >= 10 && h <= 17; };
+  // sessao da B3 (seg-sex, relogio local BRT): 10:00 ate 18:30 = regular (ate 17:55) + call de fechamento (ate 18:00) + after-market (ate ~18:25).
+  // Ate la o volume do dia NAO esta consolidado => tratado como intraday. (v<=1.5 usava 17:00 e classificava volume as 17h35)
+  const isB3Session = (d) => { const h = d.getHours() + d.getMinutes() / 60, w = d.getDay(); return w >= 1 && w <= 5 && h >= 10 && h < 18.5; };
   // RVOL ajustado por horario: volume acumulado hoje ate o minuto X / media do acumulado ate o minuto X nos ultimos N pregoes.
   // history = [{ cumulative: [v(min0), v(min1), ...] }, ...] (um item por pregao). Sem historico intradiario => NOT_NORMALIZED.
   function rvolTimeAdjusted(o) {
@@ -637,10 +638,14 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     revenueGrowthYoy: ['crescimento_receita_yoy'], freeCashFlow: ['fluxo_caixa'], evEbitda: ['ev_ebitda'], pe: ['pl'], pb: ['pvp'], debtToEquity: ['divida_pl'], revenueGrowth: ['crescimento_receita'], dividendYield: ['dy'] };
   // campo -> unidade padrao (dinheiro em R$ milhoes)
   const FUND_CANON = { revenue: 'R$ mi', ebitda: 'R$ mi', ebit: 'R$ mi', netIncome: 'R$ mi', netDebt: 'R$ mi', freeCashFlow: 'R$ mi',
-    marginNetConsolidated: '%', marginNetRental: '%', marginEbitdaConsolidated: '%', marginEbitdaRental: '%', marginEbitdaUsedCars: '%', marginNetUnspecified: '%', marginEbitdaUnspecified: '%',
+    marginNetConsolidated: '%', marginNetRental: '%', marginEbitdaConsolidated: '%', marginEbitdaRac: '%', marginEbitdaGtf: '%', marginEbitdaRentalTotal: '%', marginEbitdaUsedCars: '%', marginNetUnspecified: '%', marginEbitdaUnspecified: '%',
     roic: '%', roe: '%', roa: '%', revenueGrowthYoy: '%', revenueGrowth: '%', earningsGrowth: '%', dividendYield: '%', netDebtEbitda: 'x', evEbitda: 'x', pe: 'x', pb: 'x', debtToEquity: 'x' };
   const API_DENOM = { roe: 'returnOnEquity da API (brapi/Yahoo): base/periodo nao informados; NAO e o ROE LTM do release', marginNetUnspecified: 'denominador nao informado (consolidado x segmento)', marginEbitdaUnspecified: 'denominador nao informado (consolidado x segmento)' };
-  const PUBLIC_FIELD_NAMES = { consolidatedNetMargin: 'marginNetConsolidated', consolidatedEbitdaMargin: 'marginEbitdaConsolidated', rentalEbitdaMargin: 'marginEbitdaRental', usedCarsEbitdaMargin: 'marginEbitdaUsedCars', rentalNetMargin: 'marginNetRental' };
+  const PUBLIC_FIELD_NAMES = { consolidatedNetMargin: 'marginNetConsolidated', consolidatedEbitdaMargin: 'marginEbitdaConsolidated', racEbitdaMargin: 'marginEbitdaRac', gtfEbitdaMargin: 'marginEbitdaGtf', rentalTotalEbitdaMargin: 'marginEbitdaRentalTotal', usedCarsEbitdaMargin: 'marginEbitdaUsedCars', rentalNetMargin: 'marginNetRental' };
+  // metrica e segmento de cada campo (valor de um segmento NUNCA e promovido a consolidado)
+  const FUND_META = { marginEbitdaConsolidated: ['EBITDA_MARGIN', 'CONSOLIDATED', 'EBITDA consolidado / receita liquida consolidada'], marginNetConsolidated: ['NET_MARGIN', 'CONSOLIDATED', 'lucro liquido consolidado / receita liquida consolidada'],
+    marginEbitdaRac: ['EBITDA_MARGIN', 'RAC', 'EBITDA do segmento RAC / receita liquida do RAC'], marginEbitdaGtf: ['EBITDA_MARGIN', 'GTF', 'EBITDA do segmento GTF / receita liquida do GTF'], marginEbitdaRentalTotal: ['EBITDA_MARGIN', 'RENTAL_TOTAL', 'EBITDA total de locacao (RAC+GTF) / receita liquida de locacao'],
+    marginEbitdaUsedCars: ['EBITDA_MARGIN', 'USED_CARS', 'EBITDA de seminovos / receita liquida de seminovos'], marginNetRental: ['NET_MARGIN', 'RENTAL_TOTAL', 'lucro liquido da locacao / receita liquida de locacao'] };
   const LEGACY_API_MAP = { pl: 'pe', pvp: 'pb', ev_ebitda: 'evEbitda', roe: 'roe', roa: 'roa', margem_liquida: 'marginNetUnspecified', margem_ebitda: 'marginEbitdaUnspecified', dy: 'dividendYield', divida_pl: 'debtToEquity', crescimento_receita: 'revenueGrowth', crescimento_lucro: 'earningsGrowth' };
   // origem: URL de CVM/B3/RI => primaria (heuristica por host); qualquer outra => WEB_SECONDARY. A alegacao do LLM NAO promove fonte.
   function classifySourceType(url) {
@@ -655,7 +660,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   function fundField(value, o) {
     o = o || {}; const v = num(value), st = o.sourceType || 'UNKNOWN', period = o.period ? String(o.period) : null, source = o.source ? String(o.source) : null;
     const status = v === null ? 'MISSING' : (PRIMARY_TYPES.indexOf(st) >= 0 && period && source) ? 'VERIFIED_PRIMARY' : 'SECONDARY_UNVERIFIED';
-    return { value: v, unit: o.unit || null, period, source, sourceType: st, denominator: o.denominator ? String(o.denominator) : null, verified: status === 'VERIFIED_PRIMARY', status };
+    return { value: v, metric: o.metric || null, segment: o.segment || null, unit: o.unit || null, period, source, sourceType: st, denominator: o.denominator ? String(o.denominator) : null, verified: status === 'VERIFIED_PRIMARY', status };
   }
   function fundFromLegacyApi(fun) {
     const out = {}; if (!fun) return out;
@@ -666,7 +671,16 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   function fundFromWeb(raw) {
     const out = {}, f = raw && raw.fields; if (!f || typeof f !== 'object') return out;
     const src = Object.assign({}, f); Object.keys(PUBLIC_FIELD_NAMES).forEach(pk => { if (src[pk] && !src[PUBLIC_FIELD_NAMES[pk]]) src[PUBLIC_FIELD_NAMES[pk]] = src[pk]; });
-    Object.keys(FUND_CANON).forEach(k => { const x = src[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url); out[k] = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_SECONDARY' : st, denominator: x.denominator }); });
+    Object.keys(FUND_CANON).forEach(k => {
+      const x = src[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url), m = FUND_META[k] || [null, 'CONSOLIDATED', null];
+      const fld = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_SECONDARY' : st, denominator: x.denominator || m[2], metric: m[0], segment: m[1] });
+      if (x.segment && String(x.segment).toUpperCase() !== m[1]) { fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; fld.claimedSegment = String(x.segment).toUpperCase(); } // ex.: valor do RAC informado como consolidado
+      out[k] = fld;
+    });
+    if (f.rentalEbitdaMargin && num(f.rentalEbitdaMargin.value) !== null) { // nome ambiguo (RAC? GTF? total?): guardado SEM uso, nunca promovido
+      const x = f.rentalEbitdaMargin, fld = fundField(x.value, { unit: '%', period: x.period, source: x.source_url, sourceType: classifySourceType(x.source_url) === 'UNKNOWN' ? 'WEB_SECONDARY' : classifySourceType(x.source_url), metric: 'EBITDA_MARGIN', segment: 'UNSPECIFIED' });
+      fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; out.marginEbitdaSegmentUnspecified = fld;
+    }
     return out;
   }
   const usableField = (f) => !!f && f.value !== null && (STATUS_WEIGHT[f.status] || 0) > 0;
@@ -676,7 +690,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const out = {}, conflicts = [], errors = [], names = {};
     (sets || []).forEach(s => Object.keys(s || {}).forEach(k => { names[k] = 1; }));
     Object.keys(names).forEach(k => {
-      const cands = sets.map(s => s && s[k]).filter(f => f && f.value !== null);
+      const all = sets.map(s => s && s[k]).filter(f => f && f.value !== null);
+      all.filter(f => f.status === 'SEGMENT_AMBIGUOUS').forEach(f => errors.push({ code: 'SEGMENT_AMBIGUOUS', field: k, claimedSegment: f.claimedSegment || f.segment, expectedSegment: (FUND_META[k] || [])[1] || null, value: f.value, detail: 'segmento incerto/divergente: valor NAO usado' }));
+      const cands = all.filter(f => f.status !== 'SEGMENT_AMBIGUOUS');
       if (!cands.length) return;
       const prim = cands.filter(f => f.status === 'VERIFIED_PRIMARY');
       if (prim.length) {
@@ -702,7 +718,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       if (fromPrimary) { // numerador e receita primarios: a margem derivada deles vence qualquer margem externa (mesmo coerente)
         out[cons] = { value: Math.round(comp * 100) / 100, unit: '%', period: rev.period, source: 'DERIVED: ' + nk + ' / revenue', sourceType: 'DERIVED', verified: true, status: 'DERIVED_FROM_PRIMARY' }; delete out[unspec];
       } else if (!usableField(out[cons])) {
-        if (usableField(out[unspec])) { out[cons] = out[unspec]; delete out[unspec]; } // validada contra a identidade => denominador = receita liquida consolidada
+        if (usableField(out[unspec])) { out[cons] = Object.assign({}, out[unspec], { segment: 'CONSOLIDATED', promotion: 'VALIDATED_BY_IDENTITY' }); delete out[unspec]; } // validada contra a identidade => denominador = receita liquida consolidada
         else { const fromPrim = nm.status === 'VERIFIED_PRIMARY' && rev.status === 'VERIFIED_PRIMARY'; out[cons] = { value: Math.round(comp * 100) / 100, unit: '%', period: rev.period, source: 'DERIVED: ' + nk + ' / revenue', sourceType: 'DERIVED', verified: fromPrim, status: fromPrim ? 'DERIVED_FROM_PRIMARY' : 'DERIVED_UNVERIFIED' }; }
       }
     });
@@ -744,6 +760,12 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return { model, priorities: pr, dollarRelevant: dollar, dollarRule, text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. ' + dollarRule : '' };
   }
 
+  // ---------- confluencia: rotulo de FORCA (nao e recomendacao operacional) ----------
+  function confluenceLevel(score) {
+    const s = num(score); if (s === null) return { score: null, bias: 'UNKNOWN', level: 'UNKNOWN', text: 'CONFLUENCE_SCORE=n/d' };
+    const bias = s >= 55 ? 'ALTA' : s <= 45 ? 'BAIXA' : 'NEUTRA', st = Math.abs(s - 50) * 2, level = st < 20 ? 'FRACO' : st < 45 ? 'MODERADO' : st < 70 ? 'FORTE' : 'MUITO_FORTE';
+    return { score: s, bias, level, text: 'CONFLUENCE_SCORE=' + s + ' -> ' + level + ' (' + bias + ')' };
+  }
   // ---------- MACD x Signal ----------
   function macdRelation(macd, signal, histogram) {
     const m = num(macd), s = num(signal), h = num(histogram);
@@ -761,18 +783,21 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const t = num(target), r = num(resistance);
     if (t === null || r === null || r <= 0) return { relation: 'UNKNOWN', classification: 'UNKNOWN', distanceAbs: null, distanceFromTargetToResistancePct: null, distPctAbs: null, distanceText: 'distancia alvo x resistencia indisponivel', tolerance: null, needsBreakout: null, text: 'relacao alvo x resistencia indisponivel' };
     const tc = Math.round(t * 100), rc = Math.round(r * 100), tolC = Math.max(2, Math.round(rc * 0.005)), d = tc - rc, dAbs = Math.abs(d) / 100, f = (v) => 'R$' + v.toFixed(2).replace('.', ',');
-    let relation, text, needsBreakout;
-    if (d === 0) { relation = 'TARGET_AT_RESISTANCE'; needsBreakout = false; text = 'Alvo coincide com a resistencia principal (' + f(r) + '); upside adicional acima do alvo exige rompimento.'; }
-    else if (d < 0 && -d <= tolC) { relation = 'TARGET_AT_OR_JUST_BELOW_RESISTANCE'; needsBreakout = false; text = 'Alvo praticamente coincide com a resistencia principal (' + f(dAbs) + ' abaixo); upside adicional acima do alvo exige rompimento.'; }
-    else if (d > 0 && d <= tolC) { relation = 'TARGET_AT_OR_JUST_ABOVE_RESISTANCE'; needsBreakout = true; text = 'Alvo ' + f(dAbs) + ' acima da resistencia (' + f(r) + '), dentro da tolerancia: o alvo exige rompimento marginal da resistencia.'; }
-    else if (d < 0) { relation = 'TARGET_BELOW_RESISTANCE'; needsBreakout = false; text = 'Alvo esta ' + f(dAbs) + ' abaixo da resistencia (' + f(r) + '); nao exige rompimento.'; }
-    else { relation = 'TARGET_ABOVE_RESISTANCE'; needsBreakout = true; text = 'Alvo esta ' + f(dAbs) + ' acima da resistencia (' + f(r) + '); o alvo exige rompimento confirmado da resistencia.'; }
+    let relation, text, needsBreakout; const AL = 'Alvo' + (label ? ' ' + label : '');
+    if (d === 0) { relation = 'TARGET_AT_RESISTANCE'; needsBreakout = false; text = AL + ' coincide com a resistencia principal (' + f(r) + '); upside adicional acima do alvo exige rompimento.'; }
+    else if (d < 0 && -d <= tolC) { relation = 'TARGET_AT_OR_JUST_BELOW_RESISTANCE'; needsBreakout = false; text = AL + ' praticamente coincide com a resistencia principal (' + f(dAbs) + ' abaixo); upside adicional acima do alvo exige rompimento.'; }
+    else if (d > 0 && d <= tolC) { relation = 'TARGET_AT_OR_JUST_ABOVE_RESISTANCE'; needsBreakout = true; text = AL + ' ' + f(dAbs) + ' acima da resistencia (' + f(r) + '), dentro da tolerancia: o alvo exige rompimento marginal da resistencia.'; }
+    else if (d < 0) { relation = 'TARGET_BELOW_RESISTANCE'; needsBreakout = false; text = AL + ' esta ' + f(dAbs) + ' abaixo da resistencia (' + f(r) + '); nao exige rompimento.'; }
+    else { relation = 'TARGET_ABOVE_RESISTANCE'; needsBreakout = true; text = AL + ' esta ' + f(dAbs) + ' acima da resistencia (' + f(r) + '); o alvo exige rompimento confirmado da resistencia.'; }
     // distancia padronizada (pedido): (resistencia / alvo - 1) * 100. Positiva = resistencia ACIMA do alvo. O texto nunca usa percentual com sinal.
     const dp = Math.round((r / t - 1) * 10000) / 100, pct = Math.abs(dp).toFixed(2).replace('.', ','), lb = 'Target ' + (label || ''), lbs = lb.trim();
     const distanceText = dp >= 0 ? 'Resistencia esta ' + pct + '% acima do ' + lbs + ' (' + f(dAbs) + ' entre ambos).' : lbs + ' esta ' + (Math.round((t / r - 1) * 10000) / 100).toFixed(2).replace('.', ',') + '% acima da resistencia (' + f(dAbs) + ' entre ambos).';
     const classification = (relation === 'TARGET_BELOW_RESISTANCE' || relation === 'TARGET_ABOVE_RESISTANCE') ? relation : 'TARGET_AT_RESISTANCE';
     return { relation, classification, distanceAbs: dAbs, signedDistance: d / 100, distanceFromTargetToResistancePct: dp, distPctAbs: dp >= 0 ? Math.abs(dp) : Math.round((t / r - 1) * 10000) / 100, distanceText, tolerance: tolC / 100, needsBreakout, text };
   }
+  // Funcoes INDEPENDENTES por horizonte: o valor de um horizonte nunca e reaproveitado pelo outro.
+  function target15ToResistance(target15, resistance) { return targetResistance(target15, resistance, '15D'); }
+  function target30ToResistance(target30, resistance) { return targetResistance(target30, resistance, '30D'); }
   // avaliacao de margem SEM rotulo absoluto ("critica"): so com benchmark (historico proprio, pares ou tendencia) ha comparacao
   function assessMargin(value, label, bench) {
     const v = num(value), nm = label || 'MARGEM', b = bench || {};
@@ -882,8 +907,11 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       reward30Abs: g.reward30Abs, upside30dPct: g.upside30Pct, rewardRisk30d: g.rr30,
       priceVsMm9: priceVsMA(g.price, m.mm9), priceVsMm21: priceVsMA(g.price, m.mm21),
       priceVsMm50: priceVsMA(g.price, m.mm50), priceVsMm200: priceVsMA(g.price, m.mm200),
-      targetResistance: targetResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia, '30D'),
-      targetResistance15d: targetResistance(g.target15, ind.suporte_resistencia && ind.suporte_resistencia.resistencia, '15D'),
+      resistancePrice: num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
+      target30ToResistance: target30ToResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
+      target15ToResistance: target15ToResistance(g.target15, ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
+      target15DistanceAbs: target15ToResistance(g.target15, ind.suporte_resistencia && ind.suporte_resistencia.resistencia).distanceAbs,
+      target30DistanceAbs: target30ToResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia).distanceAbs,
       macdVsSignal: mc.macdVsSignal, macdHistogramExpected: mc.histogramExpected, macdHistogramConsistent: mc.histogramConsistent, macdText: mc.text,
       upsideToResistancePct: (g.price > 0 && num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia) !== null) ? upsidePct(g.price, ind.suporte_resistencia.resistencia) : null,
       mmStack: st.stack, trendShort: tr.trendShort, trendMedium: tr.trendMedium, trendLong: tr.trendLong, trendRegime: tr.trendRegime,
@@ -931,8 +959,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + 'TARGET_30D=' + f(g.target30d) + ' | UPSIDE_30D=' + fmtPct(g.upside30dPct) + ' | RR_30D=' + fmtRewardRisk(g.rewardRisk30d) + '\n'
       + 'PRICE_VS_MM9=' + g.priceVsMm9 + ' | PRICE_VS_MM21=' + g.priceVsMm21 + ' | PRICE_VS_MM50=' + g.priceVsMm50 + ' | PRICE_VS_MM200=' + g.priceVsMm200 + '\n'
       + 'MM_STACK=' + g.mmStack + ' | INTEGRIDADE=' + g.integrityStatus + '\n'
-      + 'ALVO_X_RESISTENCIA=' + g.targetResistance.relation + ' | ' + g.targetResistance.text + '\n'
-      + 'DISTANCIA_TARGET15D_RESISTENCIA: ' + g.targetResistance15d.distanceText + ' | DISTANCIA_TARGET30D_RESISTENCIA: ' + g.targetResistance.distanceText + ' (use estas frases; nunca percentual com sinal negativo)\n'
+      + 'ALVO15D_X_RESISTENCIA=' + g.target15ToResistance.relation + ' | ' + g.target15ToResistance.text + ' | ' + g.target15ToResistance.distanceText + '\n'
+      + 'ALVO30D_X_RESISTENCIA=' + g.target30ToResistance.relation + ' | ' + g.target30ToResistance.text + ' | ' + g.target30ToResistance.distanceText + ' (NUNCA troque valores entre 15D e 30D; nunca percentual com sinal negativo)\n'
       + 'MACD_VS_SIGNAL=' + g.macdVsSignal + ' | ' + g.macdText + '\n'
       + 'TREND_SHORT=' + g.trendShort + ' | TREND_MEDIUM=' + g.trendMedium + ' | TREND_LONG=' + g.trendLong + ' | TREND_REGIME=' + g.trendRegime + '\n'
       + 'VOLUME=' + g.volume.label + (g.volume.ratio !== null ? ' (' + g.volume.ratio.toFixed(2) + 'x)' : '') + ' | Volume e fator de CONFIRMACAO, nunca veto: NAO use "red flag" para volume.' + (g.volume.info ? ' ' + g.volume.info : '') + '\n'
@@ -1007,11 +1035,12 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       lvl('ROE', /\broe(?:\s+ltm)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.roe], 0.6);
       lvl('ROIC', /\broic(?:\s+ltm)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.roic], 0.6);
       lvl('Margem liquida', /margem\s+l[ií]quida(?:\s+consolidada)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.marginNetConsolidated, F.marginNetRental], 0.6);
-      lvl('Margem EBITDA', /margem\s+ebitda(?:\s+consolidada)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.marginEbitdaConsolidated, F.marginEbitdaRental], 0.6);
+      lvl('Margem EBITDA', /margem\s+ebitda(?:\s+consolidada)?\s*(?:de|=|:|em)?\s*(\d+(?:[.,]\d+)?)\s*%/gi, [F.marginEbitdaConsolidated, F.marginEbitdaRentalTotal], 0.6);
     }
     if (/instituciona\w*\s+(?:est[aá]\s+)?(?:comprand|acumulan)|smart\s*money\s+(?:est[aá]\s+)?(?:comprand|acumulan)|grandes?\s+players?\s+(?:est[aá]\s+)?comprand/i.test(t)) out.push({ severity: 'WARN', issue: 'Afirmacao de fluxo institucional nao comprovada pelos dados disponiveis' });
     if (/red\s*flag[^.!?]{0,80}(?:volume|liquidez)|(?:volume|liquidez)[^.!?]{0,80}red\s*flag/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume nao e veto: "red flag" para volume e proibido (fator de confirmacao)' });
     if (/opera[cç][õo]es?\s+globais|opera[cç][aã]o\s+global|presen[cç]a\s+global|receitas?\s+em\s+m[uú]ltiplas\s+moedas/i.test(t) && !(g.geography && g.geography.foreignRevenueExposure === 'EVIDENCED')) out.push({ severity: 'BLOCK', issue: 'Afirmacao de operacao global/receita em multiplas moedas sem evidencia de receita no exterior' });
+    if (/conflu[eê]ncia[^.!?]{0,50}\b(?:compra|venda)(?:[\s_]forte)?\b/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Confluencia e subscore de FORCA (FRACO/MODERADO/FORTE/MUITO_FORTE); nao use COMPRA/VENDA' });
     // MACD x Signal: relacao oficial; texto contraditorio e removido/regenerado
     if (g.macdVsSignal) {
       const exp = (x) => x === 'acima' ? 'BELOW' : 'ABOVE';  // "signal acima do macd" => MACD abaixo do Signal
@@ -1022,11 +1051,23 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     }
     // distancia alvo x resistencia: sem percentual negativo ambiguo e magnitude igual a oficial
     if (/dist[aâ]ncia[^.!?]{0,40}[-−]\s*\d+(?:[.,]\d+)?\s*%[^.!?]{0,40}resist/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Distancia ate a resistencia com percentual negativo ambiguo' });
-    if (g.targetResistance15d && g.targetResistance) {
-      const offs = [g.targetResistance15d.distPctAbs, g.targetResistance.distPctAbs, g.upsideToResistancePct];
+    if (g.target15ToResistance && g.target30ToResistance) {
+      const offs = [g.target15ToResistance.distPctAbs, g.target30ToResistance.distPctAbs, g.upsideToResistancePct];
       lvl('Distancia target x resistencia', /resist[eê]ncia\s+(?:est[aá]\s+)?(?:a\s+)?(\d+(?:[.,]\d+)?)\s*%\s+(?:acima|abaixo)\s+d[oa]\s+(?:target|alvo)/gi, offs, 0.15);
     }
-    const tr = g.targetResistance;
+    if (g.target15ToResistance && g.target30ToResistance && g.resistancePrice !== null) { // nunca cruzar horizontes (bug MOVI3: R$0,02 do 30D atribuido ao 15D)
+      const known = [g.currentPrice, g.stopPrice, g.target15d, g.target30d, g.resistancePrice].filter(v => v !== null && v !== undefined);
+      splitSentences(t).forEach(s => {
+        if (!/resist/i.test(s)) return;
+        const h15 = /\b(?:alvo|target)\s*15\s*d\b|\b15\s*d(?:ias)?\b/i.test(s), h30 = /\b(?:alvo|target)\s*30\s*d\b|\b30\s*d(?:ias)?\b/i.test(s);
+        if (h15 === h30) return; const H = h15 ? g.target15ToResistance : g.target30ToResistance, O = h15 ? g.target30ToResistance : g.target15ToResistance, nm = h15 ? '15D' : '30D';
+        const re = /R\$\s*(\d+(?:[.,]\d+)?)/g; let q;
+        while ((q = re.exec(s)) !== null) { const v = num(String(q[1]).replace(',', '.')); if (v === null || known.some(k => Math.abs(k - v) <= 0.005)) continue;
+          if (Math.abs(v - H.distanceAbs) > 0.011) out.push({ severity: 'BLOCK', issue: 'Distancia R$' + q[1] + ' atribuida ao Alvo ' + nm + ' mas a oficial do ' + nm + ' e R$' + H.distanceAbs.toFixed(2) + (Math.abs(v - O.distanceAbs) <= 0.011 ? ' (valor do OUTRO horizonte)' : '') }); }
+        if (/coincid|praticamente\s+(?:na|igual)|na\s+resist/i.test(s) && H.classification !== 'TARGET_AT_RESISTANCE') out.push({ severity: 'BLOCK', issue: 'Texto diz que o Alvo ' + nm + ' coincide com a resistencia mas classification=' + H.classification });
+      });
+    }
+    const tr = g.target30ToResistance;
     if (tr && tr.relation !== 'UNKNOWN') {
       // 'upside adicional acima do alvo exige rompimento' e correto (e o texto padrao); so o ALVO em si nao pode exigir rompimento se esta abaixo/na resistencia
       if (/(?:alvo|target)[^.!?]{0,60}exige\s+(?:o\s+|um\s+)?rompimento/i.test(t.replace(/(?:upside|potencial)[^.!?]*?exige\s+(?:o\s+|um\s+)?rompimento/gi, '')) && !tr.needsBreakout) out.push({ severity: 'BLOCK', issue: 'Texto diz que o alvo exige rompimento mas relation=' + tr.relation });
@@ -1035,7 +1076,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     }
     if (/margem[^.!?]{0,80}cr[ií]tic[ao]|cr[ií]tic[ao][^.!?]{0,40}margem/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Margem nao pode ser classificada como "critica" sem benchmark' });
     if (g.volume && g.volume.usable === false) { // pregao aberto sem RVOL ajustado: nenhuma classificacao/leitura direcional de volume
-      if (/volume[^.!?]{0,60}\b(?:fraco|fraca|fraqueza|reduzid[oa]|baix[oa]|abaixo|acima|elevad[oa]|alto|normal|forte|aquecid[oa]|seco)\b/i.test(t) || /\b(?:fraco|reduzid[oa]|baix[oa]|elevad[oa])\b[^.!?]{0,20}volume/i.test(t) || /\b\d+[.,]\d+\s*x\b[^.!?]{0,50}\b(?:abaixo|acima|fraco|forte|normal|reduzid[oa])\b/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume intraday nao normalizado nao pode ser classificado nem usado direcionalmente' });
+      if (/\b(?:ABAIXO_DA_MEDIA|MUITO_ABAIXO|ACIMA_DA_MEDIA|MUITO_ACIMA|EXPLOSIVO|VOLUME_SECO)\b/.test(t) || /volume[^.!?]{0,60}\b(?:fraco|fraca|fraqueza|reduzid[oa]|baix[oa]|abaixo|acima|elevad[oa]|alto|normal|forte|aquecid[oa]|seco)\b/i.test(t) || /\b(?:fraco|reduzid[oa]|baix[oa]|elevad[oa])\b[^.!?]{0,20}volume/i.test(t) || /\b\d+[.,]\d+\s*x\b[^.!?]{0,50}\b(?:abaixo|acima|fraco|forte|normal|reduzid[oa])\b/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume intraday nao normalizado nao pode ser classificado nem usado direcionalmente' });
     }
     if (g.trendRegime && g.trendRegime !== 'UNKNOWN' && g.trendRegime !== 'MIXED' && /tend[eê]ncia\s+(?:de\s+)?(?:curto\s+prazo\s+)?lateral/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz tendencia lateral mas trend_regime=' + g.trendRegime });
     return { ok: out.filter(x => x.severity === 'BLOCK').length === 0, issues: out };
@@ -1104,7 +1145,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, targetResistance, macdRelation, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -1529,11 +1570,11 @@ function calcTravas(ind, quote, forcaRelativa, geometryOverride) {
   else travas.tendencia = geometry.trendRegime !== "DOWNTREND";
 
   // CRITICA 4: Upside real ate resistencia >= 3% (dado ausente => indisponivel, nunca 0)
-  // upside ate a resistencia: calculado pelo nucleo com o MESMO preco da analise (nao usa distResist do backend)
-  const distResistS = AtlasCore.indicatorStatus(geometry.upsideToResistancePct);
-  const distResist = distResistS.value;
-  if (distResistS.status === "MISSING") travasIndisponiveis.push("upside");
-  else travas.upside = distResist >= 3;
+  // upside ate a resistencia: calculado pelo nucleo com o MESMO preco da analise (nao usa upsideToResistPct do backend)
+  const upsideToResistPctS = AtlasCore.indicatorStatus(geometry.upsideToResistancePct);
+  const upsideToResistPct = upsideToResistPctS.value;
+  if (upsideToResistPctS.status === "MISSING") travasIndisponiveis.push("upside");
+  else travas.upside = upsideToResistPct >= 3;
 
   // CRITICA 5: Nao sobrecomprado duplo (RSI > 70 E %B > 100). Qualquer um ausente => indisponivel (nunca 50)
   const rsiS = AtlasCore.indicatorStatus(ind.indicadores?.rsi?.rsi_ponderado);
@@ -1577,7 +1618,7 @@ function calcTravas(ind, quote, forcaRelativa, geometryOverride) {
   const total = Object.keys(travas).length;
 
   // Penalidade adicional por resistencia em camadas (para classificacao de confianca, nao para aprovar/reprovar)
-  const camadaResistencia = distResist === null ? "INDISPONIVEL" : distResist < 3 ? "REJEITA" : distResist < 4 ? "REDUZIDA" : distResist >= 6 ? "FAVORAVEL" : "OK";
+  const camadaResistencia = upsideToResistPct === null ? "INDISPONIVEL" : upsideToResistPct < 3 ? "REJEITA" : upsideToResistPct < 4 ? "REDUZIDA" : upsideToResistPct >= 6 ? "FAVORAVEL" : "OK";
   const dataCoverage = Math.round(total / (total + travasIndisponiveis.length) * 100);
 
   return {
@@ -2778,7 +2819,7 @@ function buildIndicatorsContext(ind, geometry) {
     + (Math.abs(parseFloat(ind.variacao_hoje||0)) > 15 ? " [DADO SUSPEITO - ignore esta variacao, provavel erro do Yahoo Finance]" : "")
     + "\n"
     + "TENDENCIA (deterministica): curto="+geo.trendShort+" | medio="+geo.trendMedium+" | longo="+geo.trendLong+" | regime="+geo.trendRegime+"\n"
-    + "\nCONFLUENCIA: "+conf?.score+"/100 | "+conf?.direcao+"\n"
+    + "\nCONFLUENCE_SCORE (subscore de forca, NAO e a decisao): "+AtlasCore.confluenceLevel(conf?.score).text+"\n"
     + "Confirmadores: "+conf?.sinais_confirmadores?.join(", ")+"\n"
     + "Negativos: "+conf?.sinais_negativos?.join(", ")+"\n"
     + "\nRSI PONDERADO: "+rsiAtual+" ("+i.rsi?.zona+") | 5d atras: "+(rsi5d||"?")+rsiTend+"\n"
@@ -2818,7 +2859,7 @@ function buildIndicatorsContext(ind, geometry) {
 function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals, geometry, fctx) {
   const geo = geometry || AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators }); // objeto canonico unico
   const agora = new Date();
-  const foraDoPregao = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||agora.getHours()>17;
+  const foraDoPregao = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||(agora.getHours()+agora.getMinutes()/60)>=18.5;
   const pi = manualPrice
     ? "PRECO (manual): "+(quote&&quote.currency||"R$")+" "+manualPrice
     : quote
@@ -3217,8 +3258,8 @@ async function analyze(tickerOverride) {
     // Aviso fora do pregao
     const _agora = new Date();
     const _dia = _agora.getDay();
-    const _hora = _agora.getHours();
-    const _foraPregao = _dia === 0 || _dia === 6 || _hora < 10 || _hora > 17;
+    const _hora = _agora.getHours() + _agora.getMinutes()/60;
+    const _foraPregao = _dia === 0 || _dia === 6 || _hora < 10 || _hora >= 18.5;
     const _avisoEl = document.getElementById("avisoHorarioA");
     if (_avisoEl) _avisoEl.style.display = _foraPregao ? "block" : "none";
 
@@ -3712,7 +3753,7 @@ async function runRadar() {
   // PASSO 3: Travas matematicas em TODOS os ativos com indicadores
   document.getElementById("stepsR").innerHTML = steps(STEPS_R, 3);
   const agora = new Date();
-  const foraDoPregao = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||agora.getHours()>17;
+  const foraDoPregao = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||(agora.getHours()+agora.getMinutes()/60)>=18.5;
 
   resultadosTravas = {};
   const aprovadosTravas = [];
@@ -3733,7 +3774,7 @@ async function runRadar() {
 
     if (q) {
       quotes[t].confluencia = score;
-      quotes[t].sinal_tecnico = ind.confluencia?.direcao;
+      quotes[t].sinal_tecnico = AtlasCore.confluenceLevel(ind.confluencia?.score).level;
       if (reversao) quotes[t].reversao = reversao;
     }
 
@@ -4051,7 +4092,7 @@ async function guruMontar() {
 
   // Aplica travas matematicas em todos - sem pre-filtro por variacao
   const agora = new Date();
-  const foraDoPregaoG = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||agora.getHours()>17;
+  const foraDoPregaoG = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||(agora.getHours()+agora.getMinutes()/60)>=18.5;
   const travasGuru = {};
   const novosCandidatos = [];
   const carteiraSemTravas = [];
