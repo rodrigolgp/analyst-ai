@@ -396,6 +396,354 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 </div>
 
 <script>
+/* ATLAS engine-core v1.1.0 - FONTE UNICA de matematica de trade (preco, stop, alvos, upside, downside,
+   reward/risk, preco x medias). Funcoes puras. Nenhum LLM calcula ou compara numeros.
+   Fonte da verdade deste codigo: engine/engine-core.js. O index.html recebe uma copia GERADA por
+   `node engine/build.js` (nao editar o bloco embutido a mao; engine/sync.test.js falha se divergir). */
+/* ATLAS-ENGINE-BEGIN */
+(function (root) {
+  'use strict';
+  const ENGINE_SCHEMA_VERSION = '1.1.0';
+  const ANALYSIS_SCHEMA_VERSION = 2;
+  const RR_TOL = 0.02;            // tolerancia R/R
+  const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
+  const PRICE_TOL = 0.01;         // tolerancia de preco (1 centavo)
+  // DECISAO DE PROJETO (a validar): alvo 15D = distancia ate o alvo 30D x raiz(15/30), pois a volatilidade
+  // escala com a raiz do tempo. Antes o alvo 15D era um numero escolhido pelo LLM.
+  const TARGET_15D_FACTOR = Math.SQRT1_2;
+
+  const num = (v) => {
+    if (v === null || v === undefined || typeof v === 'boolean') return null;
+    const n = typeof v === 'string' ? parseFloat(v.replace(',', '.')) : v;
+    return (typeof n === 'number' && Number.isFinite(n)) ? n : null;
+  };
+  const r2 = (v) => Math.round((v + Number.EPSILON) * 100) / 100;
+  const cents = (v) => { const n = num(v); return n === null ? null : r2(n); };
+
+  // dado ausente NUNCA vira neutro: 0 e valido; null/undefined/NaN/'' => MISSING
+  function indicatorStatus(v) { const n = num(v); return n === null ? { status: 'MISSING', value: null } : { status: 'AVAILABLE', value: n }; }
+
+  // ---------- primitivas ----------
+  function calcRR(entry, stop, target) {
+    const e = num(entry), s = num(stop), t = num(target);
+    if (e === null || s === null || t === null) return { valid: false, reason: 'DADO_AUSENTE', rr: null, risk_abs: null, reward_abs: null };
+    const risk = e - s, reward = t - e;
+    if (!(risk > 0)) return { valid: false, reason: 'STOP_NAO_ABAIXO_DA_ENTRADA', rr: null, risk_abs: risk, reward_abs: reward };
+    if (!(reward > 0)) return { valid: false, reason: 'ALVO_NAO_ACIMA_DA_ENTRADA', rr: null, risk_abs: risk, reward_abs: reward };
+    return { valid: true, reason: null, rr: reward / risk, risk_abs: risk, reward_abs: reward };
+  }
+  const upsidePct = (entry, target) => { const e = num(entry), t = num(target); return (e > 0 && t !== null) ? (t - e) / e * 100 : null; };
+  const downsidePct = (entry, stop) => { const e = num(entry), s = num(stop); return (e > 0 && s !== null) ? (s - e) / e * 100 : null; };
+  // distancias a partir do preco atual (monitor, carteira, alertas)
+  const distanceToStopPct = (price, stop) => { const p = num(price), s = num(stop); return (p > 0 && s !== null) ? (p - s) / p * 100 : null; };
+  const distanceToTargetPct = (price, target) => { const p = num(price), t = num(target); return (p > 0 && t !== null) ? (t - p) / p * 100 : null; };
+
+  function priceVsMA(price, ma) {
+    const p = num(price), m = num(ma);
+    if (p === null || m === null) return 'UNKNOWN';
+    const a = r2(p), b = r2(m);
+    return a > b ? 'ABOVE' : a < b ? 'BELOW' : 'EQUAL';
+  }
+  function mmStack(price, mm9, mm21, mm50, mm200) {
+    const v = { 9: priceVsMA(price, mm9), 21: priceVsMA(price, mm21), 50: priceVsMA(price, mm50), 200: priceVsMA(price, mm200) };
+    if (Object.values(v).some(x => x === 'UNKNOWN')) return { stack: 'UNKNOWN', detalhe: v };
+    const up = (k) => v[k] !== 'BELOW', dn = (k) => v[k] !== 'ABOVE';
+    let stack = 'MIXED';
+    if (up(9) && up(21) && up(50) && up(200)) stack = 'BULLISH_FULL';
+    else if (dn(9) && dn(21) && dn(50) && dn(200)) stack = 'BEARISH_FULL';
+    else if (up(9) && up(21) && dn(50) && dn(200)) stack = 'BULLISH_SHORT';
+    else if (dn(9) && dn(21) && up(50) && up(200)) stack = 'BEARISH_SHORT';
+    else if (up(9) && up(21) && up(50) && dn(200)) stack = 'RECOVERY';
+    return { stack, detalhe: v };
+  }
+
+  // distancia percentual do preco a uma media/referencia: (preco/ref - 1)*100
+  const maDistancePct = (price, ref) => { const p = num(price), m = num(ref); return (p !== null && m > 0) ? (p / m - 1) * 100 : null; };
+
+  // classificacao de tendencia (mesma regra que o backend usava), agora por comparacao do nucleo
+  function trendClass(price, mm9, mm21, mm50, mm200) {
+    const a50 = priceVsMA(price, mm50), a200 = priceVsMA(price, mm200), c921 = priceVsMA(mm9, mm21);
+    if (a50 === 'UNKNOWN' || a200 === 'UNKNOWN' || c921 === 'UNKNOWN') return 'UNKNOWN';
+    const up50 = a50 === 'ABOVE', up200 = a200 === 'ABOVE', up921 = c921 === 'ABOVE';
+    if (up50 && up200 && up921) return 'ALTA_FORTE';
+    if (up50 && up921) return 'ALTA';
+    if (!up50 && !up200 && !up921) return 'BAIXA_FORTE';
+    if (!up50 && !up921) return 'BAIXA';
+    return 'LATERAL';
+  }
+
+  // ---------- estruturas por horizonte (compatibilidade dos testes da primeira rodada) ----------
+  function horizonte(nome, entry, stop, target) {
+    const c = calcRR(entry, stop, target);
+    return { horizonte: nome, entry: num(entry), stop: num(stop), target: num(target), risk_abs: c.risk_abs, reward_abs: c.reward_abs,
+      rr: c.rr, valid: c.valid, reason: c.reason, upside_pct: upsidePct(entry, target), downside_pct: downsidePct(entry, stop) };
+  }
+  const buildSwing = (entry, stop, t15, t30) => ({ SWING_15D: horizonte('15D', entry, stop, t15), SWING_30D: horizonte('30D', entry, stop, t30) });
+
+  const fmtRewardRisk = (rr) => { const n = num(rr); return n === null ? 'N/D' : n.toFixed(2).replace('.', ',') + ' : 1'; };
+  const fmtPct = (v, d) => { const n = num(v); return n === null ? 'N/D' : (n >= 0 ? '+' : '') + n.toFixed(d === undefined ? 2 : d) + '%'; };
+
+  // ---------- PRE_DECISION_CHECK + geometria canonica ----------
+  // integrityStatus: OK | ERRO_DE_INTEGRIDADE (estrutura impossivel) | DADOS_INSUFICIENTES (falta preco/stop/alvo)
+  //                  | SEM_UPSIDE (alvo nao acima do preco: situacao real de mercado, nao corrupcao de dado)
+  function calculateTradeGeometry(input) {
+    const price = cents(input.price), stop = cents(input.stop), t15 = cents(input.target15), t30 = cents(input.target30);
+    const errors = [], missing = [], noUpside = [];
+    if (price === null) missing.push('price'); else if (!(price > 0)) errors.push('price <= 0');
+    if (stop === null) missing.push('stop'); else if (!(stop > 0)) errors.push('stop <= 0');
+    if (price > 0 && stop > 0 && !(stop < price)) errors.push('stop >= price (operacao long)');
+    if (t15 === null && t30 === null) missing.push('target');
+    for (const [n, t] of [['target15', t15], ['target30', t30]]) {
+      if (t === null) continue;
+      if (!(t > 0)) errors.push(n + ' <= 0');
+      else if (price > 0 && !(t > price)) noUpside.push(n + ' <= price');
+    }
+    const structural = errors.length === 0 && price > 0 && stop > 0;
+    const riskAbs = structural ? r2(price - stop) : null;
+    const downside = structural ? downsidePct(price, stop) : null;
+    const leg = (t) => {
+      if (!structural || t === null || !(t > price)) return { rewardAbs: null, upsidePct: t !== null && price > 0 ? upsidePct(price, t) : null, rr: null };
+      return { rewardAbs: r2(t - price), upsidePct: upsidePct(price, t), rr: (t - price) / (price - stop) };
+    };
+    const a = leg(t15), b = leg(t30);
+    let integrityStatus = 'OK';
+    if (errors.length) integrityStatus = 'ERRO_DE_INTEGRIDADE';
+    else if (missing.length) integrityStatus = 'DADOS_INSUFICIENTES';
+    else if (noUpside.length && (t15 === null || !(t15 > price)) && (t30 === null || !(t30 > price))) integrityStatus = 'SEM_UPSIDE';
+    return { price, stop, target15: t15, target30: t30, riskAbs, downsidePct: downside,
+      reward15Abs: a.rewardAbs, upside15Pct: a.upsidePct, rr15: a.rr,
+      reward30Abs: b.rewardAbs, upside30Pct: b.upsidePct, rr30: b.rr,
+      integrityStatus, integrityErrors: errors.concat(missing.map(m => 'ausente: ' + m), noUpside) };
+  }
+
+  // alvos deterministicos: 30D = min(alvo ATR, resistencia*0,997) quando preco < resistencia (regra ja existente);
+  // 15D = derivado do 30D (ver TARGET_15D_FACTOR)
+  function deriveTargets(price, atrTarget, resistance) {
+    const p = num(price), a = num(atrTarget), r = num(resistance);
+    if (a === null) return { target15: null, target30: null };
+    const t30 = (r !== null && p !== null && p < r) ? Math.min(a, r * 0.997) : a;
+    const t15 = (p !== null && t30 > p) ? p + (t30 - p) * TARGET_15D_FACTOR : t30;
+    return { target15: cents(t15), target30: cents(t30) };
+  }
+
+  // timestamp em segundos, milissegundos ou ISO => ms (ou null)
+  function toTimestampMs(v) {
+    if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? (v < 1e11 ? v * 1000 : v) : null;
+    if (typeof v === 'string' && /^\d+(\.\d+)?$/.test(v.trim())) return toTimestampMs(parseFloat(v));
+    const t = new Date(v).getTime(); return Number.isFinite(t) ? t : null;
+  }
+  // analysisGeometry: objeto canonico consumido por UI, Radar, Guru, Monitor, travas e prompts
+  function buildAnalysisGeometry(o) {
+    const ind = o.ind || {};
+    const quotePrice = num(o.price);
+    const indPrice = num(ind.preco_atual);
+    const price = quotePrice !== null ? quotePrice : indPrice;
+    const priceSource = quotePrice !== null ? 'QUOTE' : (indPrice !== null ? 'INDICATORS_LAST_CLOSE' : 'NONE');
+    const stop = num(ind.gestao_risco && ind.gestao_risco.stop_sugerido);
+    const tg = deriveTargets(price, ind.gestao_risco && ind.gestao_risco.alvo_sugerido, ind.suporte_resistencia && ind.suporte_resistencia.resistencia);
+    const g = calculateTradeGeometry({ price, stop, target15: tg.target15, target30: tg.target30 });
+    const m = (ind.indicadores && ind.indicadores.medias) || {};
+    const st = mmStack(g.price, m.mm9, m.mm21, m.mm50, m.mm200);
+    const errs = g.integrityErrors.slice();
+    let status = g.integrityStatus;
+    if (o.asOf !== undefined && o.asOf !== null && o.asOf !== '') {
+      const t = toTimestampMs(o.asOf);
+      // futuro bloqueia; formato ilegivel so avisa (formato varia por fonte de cotacao e nao pode derrubar a analise inteira)
+      if (t === null) errs.push('aviso: timestamp ilegivel (ignorado)');
+      else if (t > Date.now() + 5 * 60000) { errs.push('timestamp no futuro'); status = 'ERRO_DE_INTEGRIDADE'; }
+    }
+    return {
+      currentPrice: g.price, priceSource, stopPrice: g.stop, target15d: g.target15, target30d: g.target30,
+      riskAbs: g.riskAbs, downsidePct: g.downsidePct,
+      reward15Abs: g.reward15Abs, upside15dPct: g.upside15Pct, rewardRisk15d: g.rr15,
+      reward30Abs: g.reward30Abs, upside30dPct: g.upside30Pct, rewardRisk30d: g.rr30,
+      priceVsMm9: priceVsMA(g.price, m.mm9), priceVsMm21: priceVsMA(g.price, m.mm21),
+      priceVsMm50: priceVsMA(g.price, m.mm50), priceVsMm200: priceVsMA(g.price, m.mm200),
+      upsideToResistancePct: (g.price > 0 && num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia) !== null) ? upsidePct(g.price, ind.suporte_resistencia.resistencia) : null,
+      mmStack: st.stack, trend: trendClass(g.price, m.mm9, m.mm21, m.mm50, m.mm200), integrityStatus: status, integrityErrors: errs,
+      targetSource: 'ATR_RESISTENCIA_DETERMINISTICO',
+      engineSchemaVersion: ENGINE_SCHEMA_VERSION, analysisSchemaVersion: ANALYSIS_SCHEMA_VERSION
+    };
+  }
+  // horizonte que GOVERNA a recomendacao (explicito). Padrao 30D (o mesmo alvo que a trava R/R sempre usou).
+  function governingHorizon(g, prazoDias) {
+    const h = num(prazoDias) !== null && num(prazoDias) <= 15 ? '15D' : '30D';
+    return h === '15D'
+      ? { horizon: '15D', rewardRisk: g.rewardRisk15d, upsidePct: g.upside15dPct, target: g.target15d }
+      : { horizon: '30D', rewardRisk: g.rewardRisk30d, upsidePct: g.upside30dPct, target: g.target30d };
+  }
+  // posicao ja aberta (Monitor / carteira / alertas): usa os niveis da operacao, nunca R/R persistido
+  function operationGeometry(op, currentPrice) {
+    const entry = num(op.preco_medio !== undefined ? op.preco_medio : op.entry), stop = num(op.stop_loss !== undefined ? op.stop_loss : op.stop);
+    const target = num(op.alvo !== undefined ? op.alvo : op.target);
+    const prazo = num(op.prazo_dias);
+    const g = calculateTradeGeometry({ price: entry, stop, target15: prazo !== null && prazo <= 15 ? target : null, target30: prazo !== null && prazo <= 15 ? null : target });
+    return { entry: g.price, stop: g.stop, target: target, rrAtEntry: prazo !== null && prazo <= 15 ? g.rr15 : g.rr30,
+      distToStopPct: distanceToStopPct(currentPrice, stop), distToTargetPct: distanceToTargetPct(currentPrice, target),
+      stopHit: num(currentPrice) !== null && stop !== null ? num(currentPrice) <= stop : null,
+      targetHit: num(currentPrice) !== null && target !== null ? num(currentPrice) >= target : null,
+      integrityStatus: g.integrityStatus, operationSchemaVersion: 2, engineSchemaVersion: ENGINE_SCHEMA_VERSION };
+  }
+
+  // ---------- o que o LLM recebe / nomes padronizados ----------
+  function storageFields(g) {
+    return { price_current: g.currentPrice, stop_price: g.stopPrice, target_15d: g.target15d, target_30d: g.target30d,
+      downside_pct: g.downsidePct, upside_15d_pct: g.upside15dPct, upside_30d_pct: g.upside30dPct,
+      reward_risk_15d: g.rewardRisk15d, reward_risk_30d: g.rewardRisk30d,
+      price_vs_mm9: g.priceVsMm9, price_vs_mm21: g.priceVsMm21, price_vs_mm50: g.priceVsMm50, price_vs_mm200: g.priceVsMm200,
+      mm_stack: g.mmStack, integrity_status: g.integrityStatus,
+      engine_schema_version: g.engineSchemaVersion, analysis_schema_version: g.analysisSchemaVersion };
+  }
+  function officialBlock(g) {
+    const f = (v) => v === null || v === undefined ? 'N/D' : (typeof v === 'number' ? v.toFixed(2) : v);
+    return '\n=== VALORES OFICIAIS (CALCULADOS DETERMINISTICAMENTE) ===\n'
+      + 'Estes valores sao a unica fonte numerica oficial. NAO recalcule. NAO substitua. NAO infira valores diferentes. Sua funcao e interpretar.\n'
+      + 'PRICE=' + f(g.currentPrice) + ' | STOP=' + f(g.stopPrice) + ' | DOWNSIDE=' + fmtPct(g.downsidePct) + '\n'
+      + 'TARGET_15D=' + f(g.target15d) + ' | UPSIDE_15D=' + fmtPct(g.upside15dPct) + ' | RR_15D=' + fmtRewardRisk(g.rewardRisk15d) + '\n'
+      + 'TARGET_30D=' + f(g.target30d) + ' | UPSIDE_30D=' + fmtPct(g.upside30dPct) + ' | RR_30D=' + fmtRewardRisk(g.rewardRisk30d) + '\n'
+      + 'PRICE_VS_MM9=' + g.priceVsMm9 + ' | PRICE_VS_MM21=' + g.priceVsMm21 + ' | PRICE_VS_MM50=' + g.priceVsMm50 + ' | PRICE_VS_MM200=' + g.priceVsMm200 + '\n'
+      + 'MM_STACK=' + g.mmStack + ' | INTEGRIDADE=' + g.integrityStatus + '\n'
+      + 'ABOVE = preco acima da media; BELOW = abaixo; UNKNOWN = dado indisponivel (nao comente).\n'
+      + '=== FIM VALORES OFICIAIS ===\n';
+  }
+
+  // ---------- divergencias do LLM: ignorar o numero do LLM, usar o oficial, registrar ----------
+  function makeDivergence(ticker, field, rawValue, llmValue, officialValue) {
+    return { ticker: ticker || null, timestamp: new Date().toISOString(), field, rawValue, llmValue, officialValue, engineVersion: ENGINE_SCHEMA_VERSION };
+  }
+  function reconcileLLM(data, g, ticker) {
+    const div = [];
+    if (!data || typeof data !== 'object') return { data, divergences: div };
+    const chk = (field, raw, official, tol) => {
+      const l = num(raw), o = num(official);
+      if (raw === undefined || raw === null || raw === '') return;
+      if (o === null) { if (l !== null) div.push(makeDivergence(ticker, field, raw, l, null)); return; }
+      if (l === null || Math.abs(l - o) > tol) div.push(makeDivergence(ticker, field, raw, l, o));
+    };
+    chk('preco', data.preco, g.currentPrice, PRICE_TOL);
+    chk('stop', data.stop, g.stopPrice, PRICE_TOL);
+    chk('alvo_preco_15d', data.alvo_preco_15d, g.target15d, PRICE_TOL);
+    chk('alvo_preco_30d', data.alvo_preco_30d, g.target30d, PRICE_TOL);
+    chk('upside_15d', data.upside_15d, g.upside15dPct, PCT_TOL);
+    chk('upside_30d', data.upside_30d, g.upside30dPct, PCT_TOL);
+    chk('downside', data.downside, g.downsidePct, PCT_TOL);
+    if (data.rr !== undefined && data.rr !== null && data.rr !== '') div.push(makeDivergence(ticker, 'rr', data.rr, null, g.rewardRisk30d));
+    const s = (v, d) => num(v) === null ? '' : num(v).toFixed(d);
+    data.preco = s(g.currentPrice, 2); data.stop = s(g.stopPrice, 2);
+    data.alvo_preco_15d = s(g.target15d, 2); data.alvo_preco_30d = s(g.target30d, 2);
+    data.upside_15d = g.upside15dPct === null ? '' : s(g.upside15dPct, 2) + '%';
+    data.upside_30d = g.upside30dPct === null ? '' : s(g.upside30dPct, 2) + '%';
+    data.downside = g.downsidePct === null ? '' : s(g.downsidePct, 2) + '%';
+    data.reward_risk_15d = g.rewardRisk15d; data.reward_risk_30d = g.rewardRisk30d;
+    delete data.rr; delete data.alvo30; delete data.alvo60;
+    if (Array.isArray(data.prev)) {
+      data.prev = data.prev.map(p => {
+        const d = num(p.d);
+        if (d === 15) { chk('prev15.a', p.a, g.target15d, PRICE_TOL); return Object.assign({}, p, { a: s(g.target15d, 2) || 'N/D', u: g.upside15dPct === null ? 'N/D' : s(g.upside15dPct, 2) + '%' }); }
+        if (d === 30) { chk('prev30.a', p.a, g.target30d, PRICE_TOL); return Object.assign({}, p, { a: s(g.target30d, 2) || 'N/D', u: g.upside30dPct === null ? 'N/D' : s(g.upside30dPct, 2) + '%' }); }
+        return Object.assign({}, p, { a: 'N/D', u: 'N/D' }); // sem definicao deterministica para outros prazos
+      });
+    }
+    return { data, divergences: div };
+  }
+
+  // ---------- POST_LLM_CHECK ----------
+  const MM_RE = /\b(acima|abaixo)\s+d[aeo]s?\s+(?:a\s+)?(?:mm|m[eé]dias?(?:\s+m[oó]v(?:eis|el))?)\s*((?:\d+\s*(?:,|e|\/|ou)?\s*(?:mm\s*)?)+)/gi;
+  function postLLMCheck(text, g) {
+    const out = [], t = String(text || '');
+    const pv = { 9: g.priceVsMm9, 21: g.priceVsMm21, 50: g.priceVsMm50, 200: g.priceVsMm200 };
+    let m; MM_RE.lastIndex = 0;
+    while ((m = MM_RE.exec(t)) !== null) {
+      const dir = m[1].toLowerCase(), nums = (m[2].match(/\d+/g) || []).map(Number);
+      for (const k of nums) {
+        if (!pv[k] || pv[k] === 'UNKNOWN') { if (pv[k] === 'UNKNOWN') out.push({ severity: 'BLOCK', issue: 'Texto compara com MM' + k + ' mas dado indisponivel (UNKNOWN)' }); continue; }
+        if ((dir === 'abaixo' && pv[k] === 'ABOVE') || (dir === 'acima' && pv[k] === 'BELOW')) out.push({ severity: 'BLOCK', issue: 'Texto diz ' + dir + ' da MM' + k + ' mas price_vs_mm' + k + '=' + pv[k] });
+      }
+    }
+    const rrList = [g.rewardRisk15d, g.rewardRisk30d].filter(v => v !== null && v !== undefined);
+    if (/\b1\s*:\s*\d+(?:[.,]\d+)?\b/.test(t) && /r\/?r|risco|reward/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Notacao R/R 1:X fora do padrao "X,XX : 1"' });
+    const re = /(\d+(?:[.,]\d+)?)\s*:\s*1\b/g; let r;
+    while ((r = re.exec(t)) !== null) { const v = num(r[1]); if (!rrList.some(o => Math.abs(o - v) <= RR_TOL)) out.push({ severity: 'BLOCK', issue: 'R/R no texto (' + r[1] + ') diverge do oficial (' + rrList.map(x => x.toFixed(2)).join(' / ') + ')' }); }
+    const lvl = (label, rx, officials, tol) => { let q; while ((q = rx.exec(t)) !== null) { const v = num(q[1]); if (v !== null && officials.filter(o => o !== null && o !== undefined).length && !officials.some(o => o !== null && o !== undefined && Math.abs(Math.abs(o) - Math.abs(v)) <= tol)) out.push({ severity: 'BLOCK', issue: label + ' no texto (' + q[1] + ') diverge do oficial (' + officials.filter(o => o !== null && o !== undefined).map(x => x.toFixed(2)).join(' / ') + ')' }); } };
+    lvl('Stop', /\bstop(?:\s+loss)?\s*(?:de|em|:|=|a)?\s*(?:R\$)?\s*(\d+[.,]\d+)/gi, [g.stopPrice], 0.02);
+    lvl('Alvo', /\balvo(?:\s+de\s+\d+\s*d(?:ias?)?)?\s*(?:de|em|:|=|a)?\s*(?:R\$)?\s*(\d+[.,]\d+)/gi, [g.target15d, g.target30d], 0.02);
+    lvl('Upside', /\bupside(?:\s+de|\s*:|\s*=)?\s*([+-]?\d+(?:[.,]\d+)?)\s*%/gi, [g.upside15dPct, g.upside30dPct], PCT_TOL + 0.05);
+    lvl('Downside', /\bdownside(?:\s+de|\s*:|\s*=)?\s*([+-]?\d+(?:[.,]\d+)?)\s*%/gi, [g.downsidePct], PCT_TOL + 0.05);
+    if (/instituciona\w*\s+(?:est[aá]\s+)?(?:comprand|acumulan)|smart\s*money\s+(?:est[aá]\s+)?(?:comprand|acumulan)|grandes?\s+players?\s+(?:est[aá]\s+)?comprand/i.test(t)) out.push({ severity: 'WARN', issue: 'Afirmacao de fluxo institucional nao comprovada pelos dados disponiveis' });
+    return { ok: out.filter(x => x.severity === 'BLOCK').length === 0, issues: out };
+  }
+  // divide em frases sem lookbehind (compat. Safari antigo); ponto dentro de numero (34.50) nao divide
+  function splitSentences(text) {
+    const t = String(text === null || text === undefined ? '' : text), re = /[\s\S]+?(?:[.!?]+(?=\s|$)|$)\s*/g, out = []; let m;
+    while ((m = re.exec(t)) !== null) { if (m[0] === '') { re.lastIndex++; continue; } out.push(m[0]); if (re.lastIndex >= t.length) break; }
+    return out.length ? out : [t];
+  }
+  // percorre os campos de texto do JSON do LLM
+  function collectTextPaths(data) {
+    const paths = [];
+    const add = (obj, key, path) => { if (obj && typeof obj[key] === 'string') paths.push({ obj, key, path }); };
+    if (!data) return paths;
+    add(data, 'res', 'res'); add(data, 'just', 'just');
+    if (data.tec) Object.keys(data.tec).forEach(k => add(data.tec, k, 'tec.' + k));
+    if (data.sis) Object.keys(data.sis).forEach(k => add(data.sis[k], 'r', 'sis.' + k + '.r'));
+    if (data.cen) Object.keys(data.cen).forEach(k => add(data.cen[k], 'd', 'cen.' + k + '.d'));
+    ['cat', 'ris'].forEach(f => Array.isArray(data[f]) && data[f].forEach((_, i) => { if (typeof data[f][i] === 'string') paths.push({ obj: data[f], key: i, path: f + '[' + i + ']' }); }));
+    if (data.fun) Object.keys(data.fun).forEach(k => add(data.fun, k, 'fun.' + k));
+    return paths;
+  }
+  function reviewLLMText(data, g) {
+    const issues = [];
+    collectTextPaths(data).forEach(p => { const r = postLLMCheck(p.obj[p.key], g); r.issues.forEach(i => issues.push(Object.assign({ path: p.path }, i))); });
+    return { ok: issues.filter(i => i.severity === 'BLOCK').length === 0, issues };
+  }
+  // ultimo recurso apos 1 regeneracao: remove apenas as frases contraditorias (BLOCK)
+  function sanitizeLLMText(data, g) {
+    const removed = [];
+    collectTextPaths(data).forEach(p => {
+      const sentences = splitSentences(p.obj[p.key]);
+      const kept = sentences.filter(s => { const r = postLLMCheck(s, g); if (!r.ok) { removed.push({ path: p.path, sentence: s, issues: r.issues.map(i => i.issue) }); return false; } return true; });
+      if (kept.length !== sentences.length) p.obj[p.key] = kept.join('').trim();
+    });
+    return { data, removed };
+  }
+  // remove frases contraditorias de campos de texto soltos (Radar/Guru): sem regeneracao, so sanitiza
+  function sanitizeFields(obj, keys, g) {
+    const removed = [];
+    if (!obj) return { obj, removed };
+    keys.forEach(k => {
+      if (typeof obj[k] !== 'string') return;
+      const sents = splitSentences(obj[k]);
+      const kept = sents.filter(x => { const r = postLLMCheck(x, g); if (!r.ok) { removed.push({ path: k, sentence: x, issues: r.issues.map(i => i.issue) }); return false; } return true; });
+      if (kept.length !== sents.length) obj[k] = kept.join('').trim();
+    });
+    return { obj, removed };
+  }
+  // compat. (testes da primeira rodada)
+  function consistencyCheck(text, facts) {
+    const g = Object.assign({ priceVsMm9: facts.price_vs_mm9, priceVsMm21: facts.price_vs_mm21, priceVsMm50: facts.price_vs_mm50, priceVsMm200: facts.price_vs_mm200,
+      rewardRisk15d: null, rewardRisk30d: (facts.rr !== undefined ? facts.rr : null), stopPrice: null, target15d: null, target30d: null, upside15dPct: null, upside30dPct: null, downsidePct: null }, {});
+    const r = postLLMCheck(text, g);
+    return { ok: r.ok, errors: r.issues.filter(i => i.severity === 'BLOCK').map(i => i.issue) };
+  }
+  function checkIntegrity(shown, entry, stop, t15, t30) {
+    const sw = buildSwing(entry, stop, t15, t30), errors = [];
+    const cmp = (label, a, b, tol) => { if (a === null || a === undefined || b === null || b === undefined) return; if (Math.abs(a - b) > tol) errors.push(label + ': exibido ' + a + ' vs recalculado ' + b.toFixed(4)); };
+    cmp('rr_15d', num(shown.rr_15d), sw.SWING_15D.rr, RR_TOL); cmp('rr_30d', num(shown.rr_30d), sw.SWING_30D.rr, RR_TOL);
+    cmp('upside_15d', num(shown.upside_15d), sw.SWING_15D.upside_pct, PCT_TOL); cmp('upside_30d', num(shown.upside_30d), sw.SWING_30D.upside_pct, PCT_TOL);
+    cmp('downside', num(shown.downside), sw.SWING_15D.downside_pct, PCT_TOL);
+    if (!sw.SWING_15D.valid && sw.SWING_15D.reason === 'STOP_NAO_ABAIXO_DA_ENTRADA') errors.push('stop >= entrada');
+    return { ok: errors.length === 0, status: errors.length ? 'DATA_INTEGRITY_ERROR' : 'OK', errors, swing: sw };
+  }
+
+  const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendClass, buildSwing,
+    fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
+    storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
+  if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
+})(typeof window !== 'undefined' ? window : globalThis);
+/* ATLAS-ENGINE-END */
+</script>
+<script>
 
 let currentChartData = null;
 let mainChart = null;
@@ -794,52 +1142,50 @@ Object.defineProperty(window, "historico", { get: () => getHistorico() });
 })();
 
 // ─── TRAVAS MATEMATICAS ───────────────────────────────────────
-function calcTravas(ind, quote, forcaRelativa) {
-  if (!ind) return { passou: false, aprovadas: 0, total: 7, travas: {}, criticasFalhas: [] };
+function calcTravas(ind, quote, forcaRelativa, geometryOverride) {
+  if (!ind) return { passou: false, aprovadas: 0, total: 0, travas: {}, criticasFalhas: [], travasIndisponiveis: [], geometry: null };
 
-  const i = ind.indicadores;
+  const i = ind.indicadores || {};
   const travas = {};
+  const travasIndisponiveis = []; // dado ausente: fora do denominador, NUNCA vira valor neutro
+  // FASE1-FECHAMENTO: geometria canonica unica (preco, stop, alvos, R/R). Nada de calculo paralelo aqui.
+  const geometry = geometryOverride || AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind, asOf: quote?.time });
 
-  // ─── TRAVAS CRITICAS (R/R obrigatorio; das outras 3 permite 1 falha) ───
-  // CRITICA 1: R/R real >= 1.5
-  const stopSug = ind.gestao_risco?.stop_sugerido;
-  const alvoSug = ind.gestao_risco?.alvo_sugerido;
-  const resistencia = ind.suporte_resistencia?.resistencia;
-  const precoAtual = quote?.price || 0;
+  // ─── TRAVAS CRITICAS (R/R obrigatorio; das outras 4 permite 1 falha) ───
+  // CRITICA 1: R/R >= 1.5 no horizonte que governa a trava (30D = alvo ATR limitado pela resistencia, como sempre foi)
+  const rr30 = geometry.rewardRisk30d;
+  travas.rr = rr30 !== null && rr30 >= 1.5; // sem R/R valido => reprova (obrigatoria: nunca aprova sem dado)
 
-  // Alvo efetivo: sempre respeita a resistencia quando preco esta abaixo dela
-  // So usa ATR diretamente quando preco JA PASSOU a resistencia (rompimento confirmado)
-  const alvoEfetivo = (alvoSug && resistencia && precoAtual < resistencia)
-    ? Math.min(alvoSug, resistencia * 0.997)
-    : alvoSug;
-
-  const rrReal = (alvoEfetivo && stopSug && precoAtual && precoAtual > stopSug)
-    ? (alvoEfetivo - precoAtual) / (precoAtual - stopSug)
-    : (ind.suporte_resistencia?.rr_natural || 0);
-  travas.rr = rrReal >= 1.5;
-
-  // CRITICA 2: Stop tecnicamente viavel
-  const distStopPct = (stopSug && precoAtual) ? ((precoAtual - stopSug) / precoAtual) * 100 : null;
-  travas.stop_viavel = distStopPct === null ? true : (distStopPct > 0.5 && distStopPct <= 6);
+  // CRITICA 2: Stop tecnicamente viavel (distancia vem do nucleo; stop ausente = trava indisponivel, nao "viavel")
+  const distStopPct = geometry.downsidePct === null ? null : -geometry.downsidePct;
+  if (distStopPct === null) travasIndisponiveis.push("stop_viavel");
+  else travas.stop_viavel = distStopPct > 0.5 && distStopPct <= 6;
 
   // CRITICA 3: Tendencia nao fortemente contraria
-  travas.tendencia = ind.tendencia !== "BAIXA_FORTE";
+  // tendencia vem da geometria (comparacao preco x medias do nucleo), nao do campo pre-calculado do backend
+  if (geometry.trend === "UNKNOWN") travasIndisponiveis.push("tendencia");
+  else travas.tendencia = geometry.trend !== "BAIXA_FORTE";
 
-  // CRITICA 4: Upside real ate resistencia >= 3%
-  const distResist = ind.suporte_resistencia?.distResist || 0;
-  travas.upside = distResist >= 3;
+  // CRITICA 4: Upside real ate resistencia >= 3% (dado ausente => indisponivel, nunca 0)
+  // upside ate a resistencia: calculado pelo nucleo com o MESMO preco da analise (nao usa distResist do backend)
+  const distResistS = AtlasCore.indicatorStatus(geometry.upsideToResistancePct);
+  const distResist = distResistS.value;
+  if (distResistS.status === "MISSING") travasIndisponiveis.push("upside");
+  else travas.upside = distResist >= 3;
 
-  // CRITICA 5: Nao sobrecomprado duplo (RSI > 70 E %B > 100 simultaneamente = risco alto de correcao)
-  const rsiCrit = ind.indicadores?.rsi?.rsi_ponderado || 50;
-  const pctBCrit = ind.indicadores?.bollinger?.pctB || 50;
-  travas.nao_sobrecomprado = !(rsiCrit > 70 && pctBCrit > 100);
+  // CRITICA 5: Nao sobrecomprado duplo (RSI > 70 E %B > 100). Qualquer um ausente => indisponivel (nunca 50)
+  const rsiS = AtlasCore.indicatorStatus(ind.indicadores?.rsi?.rsi_ponderado);
+  const pctBS = AtlasCore.indicatorStatus(ind.indicadores?.bollinger?.pctB);
+  if (rsiS.status === "MISSING" || pctBS.status === "MISSING") travasIndisponiveis.push("nao_sobrecomprado");
+  else travas.nao_sobrecomprado = !(rsiS.value > 70 && pctBS.value > 100);
 
   // ─── TRAVAS SECUNDARIAS (precisa de pelo menos 2 de 5) ───
   // Volume movido para secundaria: filtro de liquidez (R$5M/dia) ja protege contra iliquidez real
   // Volume fraco penaliza confianca mas nao reprova sozinho
-  const volRatio = i.volume?.ratio || 0;
-  const volDia = quote?.volume || 0;
-  const volMedia = i.volume?.media20 || 0;
+  const volRatioS = AtlasCore.indicatorStatus(i.volume?.ratio);
+  const volRatio = volRatioS.value;
+  const volDia = AtlasCore.indicatorStatus(quote?.volume).value || 0; // 0 so aqui: soma de volume do dia; ausencia cai no ratio historico
+  const volMedia = AtlasCore.indicatorStatus(i.volume?.media20).value || 0;
 
   // Projeta volume do dia completo quando estiver dentro do pregao
   // O Yahoo retorna volume parcial (acumulado ate agora), entao comparar direto com media de dias fechados e injusto
@@ -853,13 +1199,16 @@ function calcTravas(ind, quote, forcaRelativa) {
   const volProjetado = dentroDosPregao && volDia > 0 ? volDia / fracaoMinima : volDia;
 
   const secundarias = {};
-  secundarias.volume = volProjetado > 0 && volMedia > 0 ? (volProjetado/volMedia) >= 0.3 : volRatio >= 0.3;
-  secundarias.volume_forte = volProjetado > 0 && volMedia > 0 ? (volProjetado/volMedia) >= 1.2 : volRatio >= 1.0;
-  const rsiVal = i.rsi?.rsi_ponderado || 50;
-  const pctB = i.bollinger?.pctB || 50;
-  secundarias.rsi = rsiVal >= 25 && rsiVal <= 75;
-  secundarias.macd = i.macd?.crossover !== "CRUZAMENTO_BAIXA";
-  secundarias.bollinger = pctB <= 100; // reprova se preco acima da banda superior (%B>100)
+  if (volProjetado > 0 && volMedia > 0) {
+    secundarias.volume = (volProjetado/volMedia) >= 0.3;
+    secundarias.volume_forte = (volProjetado/volMedia) >= 1.2;
+  } else if (volRatioS.status === "AVAILABLE") {
+    secundarias.volume = volRatio >= 0.3;
+    secundarias.volume_forte = volRatio >= 1.0;
+  } else { travasIndisponiveis.push("volume", "volume_forte"); }
+  if (rsiS.status === "AVAILABLE") secundarias.rsi = rsiS.value >= 25 && rsiS.value <= 75; else travasIndisponiveis.push("rsi");
+  if (i.macd && i.macd.crossover !== undefined && i.macd.crossover !== null) secundarias.macd = i.macd.crossover !== "CRUZAMENTO_BAIXA"; else travasIndisponiveis.push("macd");
+  if (pctBS.status === "AVAILABLE") secundarias.bollinger = pctBS.value <= 100; else travasIndisponiveis.push("bollinger"); // reprova se %B>100
 
   Object.assign(travas, secundarias);
 
@@ -879,11 +1228,13 @@ function calcTravas(ind, quote, forcaRelativa) {
   const total = Object.keys(travas).length;
 
   // Penalidade adicional por resistencia em camadas (para classificacao de confianca, nao para aprovar/reprovar)
-  const camadaResistencia = distResist < 3 ? "REJEITA" : distResist < 4 ? "REDUZIDA" : distResist >= 6 ? "FAVORAVEL" : "OK";
+  const camadaResistencia = distResist === null ? "INDISPONIVEL" : distResist < 3 ? "REJEITA" : distResist < 4 ? "REDUZIDA" : distResist >= 6 ? "FAVORAVEL" : "OK";
+  const dataCoverage = Math.round(total / (total + travasIndisponiveis.length) * 100);
 
   return {
     passou, aprovadas, total, travas, criticasFalhas, secundariasAprovadas,
-    camadaResistencia, rrReal: rrReal.toFixed(2), forcaRelativa
+    camadaResistencia, forcaRelativa,
+    travasIndisponiveis, dataCoverage, geometry, governingHorizon: "30D"
   };
 }
 
@@ -1868,7 +2219,7 @@ PERFIL DO INVESTIDOR:
 
 CRITERIOS INEGOCIAVEIS (valem para QUALQUER recomendacao):
 1. Score confluencia matematica >= 65
-2. R/R minimo 1:2 (risco:retorno), preferir 1:3. NOTACAO OBRIGATORIA: sempre "1:X" onde X e o retorno por unidade de risco. Ex: risco R$1, retorno R$2 = R/R "1:2". NUNCA inverter.
+2. REWARD/RISK minimo 2,00 : 1, preferir 3,00 : 1. NOTACAO UNICA: "X,XX : 1" (retorno por 1 de risco). Ex: risco R$1, retorno R$2 = "2,00 : 1". NUNCA inverter. NAO CALCULE R/R, upside ou downside: o sistema recalcula e sobrescreve; use somente os valores fornecidos.
 3. Upside minimo 4% em 15 dias (operacoes acima de 6% sao PRIORIDADE ALTA)
 4. Stop maximo 8% abaixo da entrada (ampliado para ativos volateis)
 5. Volume nao zerado no dia (exceto fora do pregao: use volume historico dos indicadores)
@@ -1979,19 +2330,19 @@ function detectarSetupReversao(ind) {
   // Diferente do setup de continuacao de tendencia - exige sinais especificos
   if (!ind) return null;
   const i = ind.indicadores;
-  const rsi = i.rsi?.rsi_ponderado;
-  const pctB = i.bollinger?.pctB;
-  const volRatio = i.volume?.ratio || 0;
+  const rsi = AtlasCore.num(i.rsi?.rsi_ponderado);   // null = MISSING (nunca neutro)
+  const pctB = AtlasCore.num(i.bollinger?.pctB);
+  const volRatio = AtlasCore.num(i.volume?.ratio);
   const suporte = ind.suporte_resistencia?.suporte;
   const preco = ind.preco_atual;
-  const distSuporteP = suporte && preco ? ((preco - suporte) / preco * 100) : null;
+  const distSuporteP = AtlasCore.distanceToStopPct(preco, suporte);
 
   const criterios = {
     rsi_sobrevendido: rsi !== null && rsi < 30,
     rsi_extremo: rsi !== null && rsi < 25,
     bollinger_abaixo: pctB !== null && pctB < 0,
     bollinger_extremo: pctB !== null && pctB < -1,
-    volume_confirmando: volRatio >= 1.2,
+    volume_confirmando: volRatio !== null && volRatio >= 1.2,
     proximo_suporte: distSuporteP !== null && distSuporteP < 5,
   };
 
@@ -2021,8 +2372,9 @@ function detectarSetupReversao(ind) {
   };
 }
 
-function buildIndicatorsContext(ind) {
+function buildIndicatorsContext(ind, geometry) {
   if (!ind) return "INDICADORES: nao disponivel";
+  const geo = geometry || AtlasCore.buildAnalysisGeometry({ price: null, ind }); // objeto canonico unico
   const i = ind.indicadores;
   const conf = ind.confluencia;
   const candle = ind.candle_pattern;
@@ -2052,33 +2404,31 @@ function buildIndicatorsContext(ind) {
     + "- Stop obrigatorio no suporte ("+ind.suporte_resistencia?.suporte+"), nao no ATR que pode ser muito largo\n"
     : "";
 
-  // Calculo deterministico: posicao do preco vs cada media movel
-  const precoNum = parseFloat(ind.preco_atual||0);
-  function posVsMedia(media, nome) {
-    if (!media || !precoNum) return "";
-    const m = parseFloat(media);
-    const dist = ((precoNum/m)-1)*100;
-    const absLabel = dist > 0.75 ? "ACIMA" : dist < -0.75 ? "ABAIXO" : Math.abs(dist) < 0.30 ? "TESTANDO" : dist > 0 ? "MARGINALMENTE_ACIMA" : "MARGINALMENTE_ABAIXO";
-    const sinal = dist >= 0 ? "+" : "";
-    return nome+"="+m.toFixed(2)+" | preco "+absLabel+" | distancia="+sinal+dist.toFixed(2)+"%\n";
+  // Posicao do preco vs medias: enums vindos do nucleo (ABOVE/BELOW/EQUAL/UNKNOWN). Nenhuma comparacao aqui.
+  const precoNum = geo.currentPrice;
+  function posVsMedia(media, nome, enumv) {
+    const m = AtlasCore.num(media);
+    if (m === null || precoNum === null) return nome+"=INDISPONIVEL | price_vs_"+nome.toLowerCase()+"=UNKNOWN\n";
+    const dist = AtlasCore.maDistancePct(precoNum, m);
+    return nome+"="+m.toFixed(2)+" | price_vs_"+nome.toLowerCase()+"="+enumv+" | distancia="+AtlasCore.fmtPct(dist)+"\n";
   }
   const mediasCtx = "\n\n=== POSICAO_VS_MEDIAS (OBRIGATORIO - NAO CONTRADIGA ESTES VALORES) ===\n"
-    + "Preco base: "+precoNum.toFixed(2)+"\n"
-    + posVsMedia(i.medias?.mm9, "MM9")
-    + posVsMedia(i.medias?.mm21, "MM21")
-    + posVsMedia(i.medias?.mm50, "MM50")
-    + posVsMedia(i.medias?.mm200, "MM200")
-    + "Confirmacao backend: acimaMM50="+i.medias?.acimaMM50+" | acimaMM200="+i.medias?.acimaMM200+"\n"
-    + "\nVIOLACAO CRITICA: Se acimaMM50=true, NUNCA escreva 'abaixo da MM50'. Se acimaMM50=false, NUNCA escreva 'acima da MM50'. Mesma regra para MM200.\n"
+    + "Preco base: "+(precoNum===null?"N/D":precoNum.toFixed(2))+"\n"
+    + posVsMedia(i.medias?.mm9, "MM9", geo.priceVsMm9)
+    + posVsMedia(i.medias?.mm21, "MM21", geo.priceVsMm21)
+    + posVsMedia(i.medias?.mm50, "MM50", geo.priceVsMm50)
+    + posVsMedia(i.medias?.mm200, "MM200", geo.priceVsMm200)
+    + "mm_stack="+geo.mmStack+"\n"
+    + "\nVIOLACAO CRITICA: ABOVE = preco acima da media; BELOW = abaixo; UNKNOWN = indisponivel (nao comente). Se price_vs_mm50=ABOVE, NUNCA escreva 'abaixo da MM50'. Se BELOW, NUNCA escreva 'acima da MM50'. Mesma regra para MM9, MM21 e MM200.\n"
     + "=== FIM POSICAO_VS_MEDIAS ===\n";
 
   return reversaoCtx  // aviso de reversao PRIMEIRO, antes de tudo
     + mediasCtx        // posicao vs medias ANTES dos indicadores
     + "=== INDICADORES MATEMATICOS (200 dias reais) ===\n"
-    + "PRECO: "+ind.preco_atual+" | HOJE: "+ind.variacao_hoje+"%"
+    + "PRECO: "+(geo.currentPrice===null?"N/D":geo.currentPrice.toFixed(2))+" | HOJE: "+ind.variacao_hoje+"%"
     + (Math.abs(parseFloat(ind.variacao_hoje||0)) > 15 ? " [DADO SUSPEITO - ignore esta variacao, provavel erro do Yahoo Finance]" : "")
     + "\n"
-    + "TENDENCIA: "+ind.tendencia+"\n"
+    + "TENDENCIA: "+geo.trend+"\n"
     + "\nCONFLUENCIA: "+conf?.score+"/100 | "+conf?.direcao+"\n"
     + "Confirmadores: "+conf?.sinais_confirmadores?.join(", ")+"\n"
     + "Negativos: "+conf?.sinais_negativos?.join(", ")+"\n"
@@ -2090,8 +2440,9 @@ function buildIndicatorsContext(ind) {
     + (macdAcelerou?" ACELERANDO":"")
     + "\nCLASSIFICACAO_MACD (obrigatoria - use APENAS esta):\n"
     + (()=>{
-        const macdV = parseFloat(i.macd?.macd||0);
-        const sigV = parseFloat(i.macd?.signal||0);
+        const macdV = AtlasCore.num(i.macd?.macd);
+        const sigV = AtlasCore.num(i.macd?.signal);
+        if (macdV === null || sigV === null) return "ESTADO_INDISPONIVEL - MACD/Signal ausentes: NAO classifique o MACD.\n";
         if (macdV > sigV && macdV > 0 && sigV > 0) return "ESTADO_A: ALTA_CONFIRMADA - MACD e Signal ambos acima de zero, MACD acima do Signal. Momentum altista consolidado.\n";
         if (macdV > sigV && macdV < 0) return "ESTADO_B: RECUPERACAO_ALTISTA - MACD cruzou acima do Signal mas ainda abaixo da linha zero. Inicio de recuperacao, nao alta confirmada.\n";
         if (macdV < sigV && macdV > 0 && sigV > 0) return "ESTADO_C: PERDA_DE_MOMENTUM - MACD abaixo do Signal, ambos positivos. Desaceleracao possivel.\n";
@@ -2099,34 +2450,24 @@ function buildIndicatorsContext(ind) {
         return "ESTADO_INDEFINIDO\n";
       })()
     + "\nMEDIAS: MM9="+i.medias?.mm9+" MM21="+i.medias?.mm21+" MM50="+i.medias?.mm50+" MM200="+i.medias?.mm200+"\n"
-    + "Acima MM50: "+i.medias?.acimaMM50+" | Acima MM200: "+i.medias?.acimaMM200+"\n"
     + "\nBOLLINGER: "+i.bollinger?.position+" | %B="+i.bollinger?.pctB+" | Squeeze: "+i.bollinger?.squeeze+"\n"
     + "VWAP: "+i.vwap?.sinal+" | Dif: "+i.vwap?.diferenca_pct+"%\n"
     + "VOLUME: "+i.volume?.status+" ("+i.volume?.ratio+"x media) | ATR: "+i.atr+"\n"
     + (i.volume?.dado_suspeito ? "[!] DADO DE VOLUME SUSPEITO: ratio "+i.volume?.ratio+"x e anormalmente baixo para este ativo. Provavel erro do Yahoo Finance. NAO reprove por volume - confirme na B3 antes de usar.\n" : "")
     + (i.vwap ? "\nVWAP: "+i.vwap?.sinal+" | Dif: "+i.vwap?.diferenca_pct+"%\n"
-      + "INTERPRETACAO_VWAP (obrigatoria): preco esta "+(parseFloat(i.vwap?.diferenca_pct||0)>=0?"ACIMA":"ABAIXO")+" da VWAP em "+Math.abs(parseFloat(i.vwap?.diferenca_pct||0)).toFixed(2)+"%. "
+      + (()=>{ const _v = AtlasCore.num(i.vwap?.diferenca_pct); return _v === null ? "INTERPRETACAO_VWAP: INDISPONIVEL (nao comente). " : "INTERPRETACAO_VWAP (obrigatoria): preco esta "+(_v>=0?"ACIMA":"ABAIXO")+" da VWAP em "+Math.abs(_v).toFixed(2)+"%. "; })()
       + "VWAP indica preco medio ponderado por volume - NAO prova fluxo institucional.\n" : "")
     + "\nCANDLE: "+candle?.pattern+" | Bias: "+candle?.bias+" | Conf: "+candle?.confianca+"%\n"
-    + "\nSUP/RES: Sup="+ind.suporte_resistencia?.suporte+" Res="+ind.suporte_resistencia?.resistencia+" R/R=1:"+ind.suporte_resistencia?.rr_natural+"\n"
-    + "STOP ATR: "+ind.gestao_risco?.stop_sugerido+" | ALVO ATR: "+ind.gestao_risco?.alvo_sugerido+"\n"
-    + (()=>{
-        const alvoATR = parseFloat(ind.gestao_risco?.alvo_sugerido||0);
-        const resist = parseFloat(ind.suporte_resistencia?.resistencia||0);
-        if (alvoATR > 0 && resist > 0 && alvoATR > resist) {
-          return "[ATENCAO] ALVO ATR ("+alvoATR.toFixed(2)+") esta ACIMA da resistencia ("+resist.toFixed(2)+"). O alvo so e alcancavel com rompimento confirmado acima de R$"+resist.toFixed(2)+". NAO diga que o alvo 'respeita' a resistencia.\n";
-        }
-        return "";
-      })()
+    + "\nSUP/RES: Sup="+(ind.suporte_resistencia?.suporte ?? "N/D")+" Res="+(ind.suporte_resistencia?.resistencia ?? "N/D")+" (referencias; R/R, stop e alvos oficiais estao no bloco VALORES OFICIAIS)\n"
     + "\nSMART MONEY: Score="+sm?.score+"/100 | "+sm?.sinal+" | MFI="+sm?.money_flow_index+"%\n"
     + (sm?.score>=70?"*** ACUMULACAO INSTITUCIONAL DETECTADA - confirmador positivo forte ***\n":"")
     + (sm?.score<30?"[ATENCAO] Smart Money baixo - pode indicar saida institucional OU inicio de recuperacao (comum em reversoes). Avalie em conjunto com MACD e volume antes de reprovar.\n":"")
-    + "\nKELLY: Half Kelly="+kelly?.half_kelly+"% | "+kelly?.explicacao+"\n"
     + "\nUSE ESSES DADOS como base. Nao estime - use os numeros reais.";
 }
 
 
-function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals) {
+function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals, geometry) {
+  const geo = geometry || AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators }); // objeto canonico unico
   const agora = new Date();
   const foraDoPregao = agora.getDay()===0||agora.getDay()===6||agora.getHours()<10||agora.getHours()>17;
   const pi = manualPrice
@@ -2135,24 +2476,18 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
       ? "PRECO: "+quote.currency+" "+quote.price+" | Var: "+quote.change+"% | Vol: "+(quote.volume||0).toLocaleString()+" | Ant: "+quote.prevClose
       : "PRECO: nao disponivel";
   const avisoH = foraDoPregao ? "\nFORA DO PREGAO: use dados historicos. NAO reprove volume zerado." : "";
-  const indCtx = indicators ? buildIndicatorsContext(indicators) : "";
+  const indCtx = indicators ? buildIndicatorsContext(indicators, geo) : "";
   const funCtx = fundamentals ? buildFundamentalsContext(fundamentals) : "";
   const ibovCtxAnalise = ibovCache ? buildIbovContext(ibovCache) : "";
   const usdCtxAnalise = usdCache ? buildUSDContext(usdCache) : "";
-  const resistenciaReal = indicators?.suporte_resistencia?.resistencia;
-  const alvoATRReal = indicators?.gestao_risco?.alvo_sugerido;
-  const stopATRReal = indicators?.gestao_risco?.stop_sugerido;
-  const regraAlvo = (resistenciaReal && alvoATRReal)
-    ? "\n\nREGRA OBRIGATORIA PARA ALVO E STOP (NAO IGNORE):\n"
-      + "- alvo_preco_15d e alvo_preco_30d NAO PODEM superar a resistencia tecnica ("+resistenciaReal+"), EXCETO se houver rompimento confirmado com volume forte (ACIMA ou EXPLOSIVO) e fechamento acima da resistencia.\n"
-      + "- Use como referencia base: ALVO ATR="+alvoATRReal+" e STOP ATR="+stopATRReal+" (ja calculados respeitando suporte/resistencia). Nao invente valores divergentes sem justificativa explicita no campo 'just'.\n"
-      + "- HORIZONTE FLEXIVEL: o investidor aceita manter posicao por 15 OU 30 dias. Calcule o R/R e a decisao final usando o MELHOR dos dois horizontes (15D ou 30D), nao apenas 15D.\n"
-      + "  Se o upside de 15D for fraco (<4%) mas o upside de 30D for bom (>=4%) com R/R de 30D >=1.5, a operacao pode ser APROVADA com prazo_recomendado=30 dias.\n"
-      + "  Inclua no JSON o campo 'prazo_recomendado' (15 ou 30) indicando qual horizonte justifica a decisao.\n"
-      + "  O campo 'rr' final deve refletir o R/R do horizonte escolhido como base da decisao, nao necessariamente o de 15D.\n"
-      + "- Se NENHUM dos dois horizontes (15D ou 30D) tiver upside real >=4% e R/R >=1.5, o sinal deve ser AGUARDA.\n"
-      + "- Mantenha consistencia: se sinal=COMPRA ou COMPRA_FORTE, justifique no campo 'just' qual horizonte (15D ou 30D) sustenta a decisao.\n"
-    : "";
+  // Valores oficiais deterministicos (unica fonte numerica). O LLM interpreta; nao calcula.
+  const regraAlvo = AtlasCore.officialBlock(geo)
+    + "\nREGRAS NUMERICAS (OBRIGATORIAS):\n"
+    + "- Voce NAO define nem recalcula alvo, stop, upside, downside ou R/R. NAO retorne esses numeros no JSON (o sistema preenche com os valores oficiais acima).\n"
+    + "- Ao citar qualquer numero desses no texto, copie exatamente o valor oficial. Ao citar medias, use apenas ABOVE/BELOW dos campos PRICE_VS_MM*; se UNKNOWN, nao comente.\n"
+    + "- HORIZONTE: o investidor aceita 15 OU 30 dias. Use RR_15D/UPSIDE_15D ou RR_30D/UPSIDE_30D oficiais para decidir e informe em prazo_recomendado (15 ou 30) qual horizonte governa a decisao.\n"
+    + "- Se o horizonte escolhido tiver RR < 1,50 : 1 ou UPSIDE < 4%, o sinal deve ser AGUARDA. Justifique em 'just' qual horizonte sustenta a decisao.\n"
+    + (geo.integrityStatus !== "OK" ? "- ATENCAO: INTEGRIDADE="+geo.integrityStatus+" ("+geo.integrityErrors.join("; ")+"). NAO recomende COMPRA; explique a limitacao dos dados.\n" : "");
 
   return buildAtlasContext()+ibovCtxAnalise+usdCtxAnalise+"\n\nMODO: ANALISE\nATIVO: "+ticker+"\n"+pi+avisoH+"\n\n"+indCtx+funCtx+regraAlvo+"\n\nREGRAS DOS 5 SISTEMAS (obrigatorio):\n"
     + "- TECNICO: indicadores tecnicos (tendencia, medias, RSI, MACD, Bollinger, volume)\n"
@@ -2160,7 +2495,7 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
     + "- FUNDAMENTOS: P/L, ROE, ROA, DY, margens, divida, crescimento\n"
     + "- MACRO: contexto macro (juros, cambio, Ibovespa, setor)\n"
     + "- NOTICIAS: EXCLUSIVAMENTE fatos externos reais - resultados, dividendos, guidance, aquisicoes, mudanca de CEO, regulacao, rating. SE NAO HOUVER NOTICIAS REAIS: retornar v='SEM_CATALISADOR' e r='Sem noticias relevantes identificadas'. PROIBIDO usar RSI, MFI, Smart Money, MACD ou qualquer indicador tecnico neste campo.\n"
-    + "\nCAMPOS DO JSON DEFINICOES CLARAS:\n- alvo_preco_15d: preco alvo para daqui a 15 dias\n- alvo_preco_30d: preco alvo para daqui a 30 dias\n- upside_15d: percentual de upside em 15 dias\n- upside_30d: percentual de upside em 30 dias\n- prev[].d: numero de dias | prev[].a: preco alvo naquele dia | prev[].u: upside% naquele dia\n\nRetorne APENAS JSON:\n{\"ticker\":\""+ticker+"\",\"nome\":\"\",\"setor\":\"\",\"mercado\":\"\",\"preco\":\"\",\"variacao_hoje\":\"\",\"sinal\":\"COMPRA\",\"forca\":8,\"score\":75,\"confianca\":78,\"prazo_recomendado\":15,\"alvo_preco_15d\":\"\",\"alvo_preco_30d\":\"\",\"stop\":\"\",\"upside_15d\":\"\",\"upside_30d\":\"\",\"downside\":\"\",\"rr\":\"1:2\",\"prev\":[{\"d\":7,\"a\":\"\",\"u\":\"\",\"c\":70},{\"d\":15,\"a\":\"\",\"u\":\"\",\"c\":62},{\"d\":30,\"a\":\"\",\"u\":\"\",\"c\":54}],\"sis\":{\"tec\":{\"v\":\"COMPRA\",\"s\":78,\"r\":\"\"},\"pa\":{\"v\":\"COMPRA\",\"s\":72,\"r\":\"\"},\"fun\":{\"v\":\"COMPRA\",\"s\":80,\"r\":\"\"},\"mac\":{\"v\":\"COMPRA\",\"s\":65,\"r\":\"\"},\"not\":{\"v\":\"COMPRA\",\"s\":70,\"r\":\"\"}},\"trav\":{\"rr\":true,\"vol\":true,\"rsi\":true,\"idx\":true,\"evt\":true,\"conc\":true,\"atr\":true},\"tec\":{\"tend\":\"\",\"rsi\":\"\",\"macd\":\"\",\"mm\":\"\",\"bol\":\"\",\"volume\":\"\",\"sup\":\"\",\"res\":\"\",\"candle\":\"\"},\"fun\":{\"pl\":\"\",\"roe\":\"\",\"mg\":\"\",\"dy\":\"\"},\"cen\":{\"oti\":{\"d\":\"\",\"p\":30},\"bas\":{\"d\":\"\",\"p\":50},\"pes\":{\"d\":\"\",\"p\":20}},\"cat\":[],\"ris\":[],\"ok\":true,\"just\":\"\",\"res\":\"\"}";
+    + "\nCAMPOS DO JSON:\n- prev[].d: numero de dias | prev[].c: confianca (0-100). NAO preencha prev[].a nem prev[].u (preenchidos pelo sistema).\n\nRetorne APENAS JSON:\n{\"ticker\":\""+ticker+"\",\"nome\":\"\",\"setor\":\"\",\"mercado\":\"\",\"preco\":\"\",\"variacao_hoje\":\"\",\"sinal\":\"COMPRA\",\"forca\":8,\"score\":75,\"confianca\":78,\"prazo_recomendado\":15,\"prev\":[{\"d\":7,\"c\":70},{\"d\":15,\"c\":62},{\"d\":30,\"c\":54}],\"sis\":{\"tec\":{\"v\":\"COMPRA\",\"s\":78,\"r\":\"\"},\"pa\":{\"v\":\"COMPRA\",\"s\":72,\"r\":\"\"},\"fun\":{\"v\":\"COMPRA\",\"s\":80,\"r\":\"\"},\"mac\":{\"v\":\"COMPRA\",\"s\":65,\"r\":\"\"},\"not\":{\"v\":\"COMPRA\",\"s\":70,\"r\":\"\"}},\"trav\":{\"rr\":true,\"vol\":true,\"rsi\":true,\"idx\":true,\"evt\":true,\"conc\":true,\"atr\":true},\"tec\":{\"tend\":\"\",\"rsi\":\"\",\"macd\":\"\",\"mm\":\"\",\"bol\":\"\",\"volume\":\"\",\"sup\":\"\",\"res\":\"\",\"candle\":\"\"},\"fun\":{\"pl\":\"\",\"roe\":\"\",\"mg\":\"\",\"dy\":\"\"},\"cen\":{\"oti\":{\"d\":\"\",\"p\":30},\"bas\":{\"d\":\"\",\"p\":50},\"pes\":{\"d\":\"\",\"p\":20}},\"cat\":[],\"ris\":[],\"ok\":true,\"just\":\"\",\"res\":\"\"}";
 }
 
 function buildRadarPrompt(candidatos, quotes, indicadoresRadar, emObservacao, resultadosTravas) {
@@ -2174,18 +2509,8 @@ function buildRadarPrompt(candidatos, quotes, indicadoresRadar, emObservacao, re
     const vol = ind?.indicadores?.volume?.status;
     const conf = ind?.confluencia?.score;
     const sm = ind?.smart_money?.score;
-    const stop = ind?.gestao_risco?.stop_sugerido;
-    const alvoATR = ind?.gestao_risco?.alvo_sugerido;
-    const resistRadar = ind?.suporte_resistencia?.resistencia;
-    const preco = q?.price || 0;
-    // Alvo efetivo: respeita resistencia quando preco esta abaixo dela
-    const alvo = (alvoATR && resistRadar && preco < parseFloat(resistRadar))
-      ? Math.min(parseFloat(alvoATR), parseFloat(resistRadar) * 0.997).toFixed(2)
-      : alvoATR;
-    // Calcula R/R real: (alvo-preco)/(preco-stop)
-    const rrReal = (stop && alvo && preco)
-      ? ((parseFloat(alvo)-preco)/(preco-parseFloat(stop))).toFixed(2)
-      : ind?.suporte_resistencia?.rr_natural || "?";
+    // geometria canonica vinda de calcTravas (mesmo objeto da trava): nada recalculado aqui
+    const g = tr?.geometry || AtlasCore.buildAnalysisGeometry({ price: q?.price, ind });
     const macd = ind?.indicadores?.macd?.crossover !== "NENHUM"
       ? ind?.indicadores?.macd?.crossover
       : ind?.indicadores?.macd?.trend;
@@ -2195,12 +2520,14 @@ function buildRadarPrompt(candidatos, quotes, indicadoresRadar, emObservacao, re
       +"(R$"+(q?.price||"?")
       +","+(q?.change||"0")+"% hoje"
       +",CONF="+(conf||"?")
-      +",RSI="+(rsi||"?")
+      +",RSI="+(rsi ?? "INDISPONIVEL")
       +",MACD="+(macd||"?")
       +",VOL="+(vol||"?")
-      +",RR="+rrReal+":1"
-      +",STOP="+(stop||"?")
-      +",ALVO="+(alvo||"?")
+      +",RR_15D="+AtlasCore.fmtRewardRisk(g.rewardRisk15d)+",RR_30D="+AtlasCore.fmtRewardRisk(g.rewardRisk30d)+"(governa)"
+      +",STOP="+(g.stopPrice ?? "N/D")
+      +",ALVO_15D="+(g.target15d ?? "N/D")+",ALVO_30D="+(g.target30d ?? "N/D")
+      +",UPSIDE_30D="+AtlasCore.fmtPct(g.upside30dPct)+",DOWNSIDE="+AtlasCore.fmtPct(g.downsidePct)
+      +",MM_STACK="+g.mmStack+(g.integrityStatus!=="OK"?",INTEGRIDADE="+g.integrityStatus:"")
       +(sm?",SM="+sm:"")
       +(candle&&candle!=="NENHUM"?",CANDLE="+candle:"")
       +(fr?",FORCA_REL="+fr.status+"("+fr.diff5d+"pp)":"")
@@ -2236,12 +2563,12 @@ EM OBSERVACAO (quase aprovados):
 
 INSTRUCOES:
 - Analise os candidatos acima e selecione os MELHORES (maximo 12)
-- Use stop e alvo matematicos fornecidos como base
+- Stop, alvos, upside, downside, Reward/Risk (RR_15D/RR_30D) e MM_STACK fornecidos acima sao OFICIAIS e deterministicos. NAO recalcule, NAO substitua e NAO retorne esses numeros no JSON: o sistema preenche. RR_30D e o horizonte que governa a selecao.
 - Se identificar problema qualitativo, coloque em EVITAR com explicacao
 - Se nenhum for bom o suficiente, retorne ops:[] com explicacao no campo macro
 
 Retorne APENAS JSON:
-{"macro":"","ops":[{"rank":1,"ticker":"","nome":"","mkt":"","score":80,"confluencia":75,"smart_money":60,"up":"","prazo":"","ref":"","stop":"","alvo":"","razao":"","cat":"","risco":""}],"observacao":[{"ticker":"","score":60,"motivo_pendente":"","quando_entrar":""}],"evitar":[""]}`;
+{"macro":"","ops":[{"rank":1,"ticker":"","nome":"","mkt":"","score":80,"confluencia":75,"smart_money":60,"prazo":"","ref":"","razao":"","cat":"","risco":""}],"observacao":[{"ticker":"","score":60,"motivo_pendente":"","quando_entrar":""}],"evitar":[""]}`;
 }
 
 function buildGuruPrompt(quotes, cap, indicadoresGuru, travasGuru) {
@@ -2274,8 +2601,9 @@ function buildGuruPrompt(quotes, cap, indicadoresGuru, travasGuru) {
     const pl = entrada > 0 ? (((atual - entrada) / entrada) * 100).toFixed(2) : "0";
     const stopN = p.stop_loss || null;
     const alvoN = p.alvo || null;
-    const dStop = stopN && atual ? (((atual - stopN) / atual) * 100).toFixed(2) : "?";
-    const dAlvo = alvoN && atual ? (((alvoN - atual) / atual) * 100).toFixed(2) : "?";
+    const _dS = AtlasCore.distanceToStopPct(atual, stopN), _dA = AtlasCore.distanceToTargetPct(atual, alvoN);
+    const dStop = _dS === null ? "?" : _dS.toFixed(2);
+    const dAlvo = _dA === null ? "?" : _dA.toFixed(2);
     const tr = travasGuru?.[p.ticker];
     const dataEntrada = p.data_entrada ? new Date(p.data_entrada) : null;
     const diasAberto = dataEntrada ? Math.round((hoje - dataEntrada) / (1000*60*60*24)) : null;
@@ -2308,9 +2636,9 @@ function buildGuruPrompt(quotes, cap, indicadoresGuru, travasGuru) {
       const tr = travasGuru?.[t];
       const conf = ind.confluencia?.score || 0;
       const rsi = ind.indicadores?.rsi?.rsi_ponderado;
-      const rr = ind.suporte_resistencia?.rr_natural;
+      const g = tr?.geometry || AtlasCore.buildAnalysisGeometry({ price: q?.price, ind });
       const falhas = tr ? Object.entries(tr.travas||{}).filter(([k,v])=>!v).map(([k])=>k).join("+") : "?";
-      return t+"(R$"+(q?.price||"?")+",CONF="+conf+",RSI="+rsi+",RR=1:"+rr
+      return t+"(R$"+(q?.price||"?")+",CONF="+conf+",RSI="+(rsi ?? "INDISPONIVEL")+",RR_30D(governa)="+AtlasCore.fmtRewardRisk(g.rewardRisk30d)+",RR_15D="+AtlasCore.fmtRewardRisk(g.rewardRisk15d)+",STOP="+(g.stopPrice ?? "N/D")+",ALVO_30D="+(g.target30d ?? "N/D")+",UPSIDE_30D="+AtlasCore.fmtPct(g.upside30dPct)+",DOWNSIDE="+AtlasCore.fmtPct(g.downsidePct)+",MM_STACK="+g.mmStack
         +",travas="+(tr?tr.aprovadas+"/"+tr.total:"?")
         +(tr&&!tr.passou?",FALHOU="+falhas:"")
         +(conf>=65&&tr?.passou?" ***APROVADO***":"")
@@ -2320,6 +2648,8 @@ function buildGuruPrompt(quotes, cap, indicadoresGuru, travasGuru) {
   const ibovCtxGuru = ibovCache ? buildIbovContext(ibovCache) : "";
   const usdCtxGuru = usdCache ? buildUSDContext(usdCache) : "";
   return buildAtlasContext()+ibovCtxGuru+usdCtxGuru+corrCtx+`
+
+REGRA NUMERICA: os candidatos acima trazem STOP, ALVO, UPSIDE, DOWNSIDE e Reward/Risk OFICIAIS (deterministicos; RR_30D governa a selecao). NAO recalcule, NAO substitua e NAO retorne preco de entrada, stop, alvo, upside ou R/R no JSON: o sistema preenche.
 
 MODO: `+modo+`
 CAPITAL TOTAL: R$`+cap.toFixed(2)+`
@@ -2347,7 +2677,7 @@ Max 6 posicoes, max 20% por ativo, 20% caixa intocavel.
 Linguagem direta. Sem drama.
 
 Retorne APENAS JSON:
-{"resumo_mercado":"","humor_mercado":"FAVORAVEL","capital_total":`+cap+`,"capital_investido":`+capitalInvestido.toFixed(2)+`,"caixa_disponivel":`+caixaDisponivel.toFixed(2)+`,"reserva_caixa":`+reserva.toFixed(2)+`,"modo":"`+modo+`","posicoes_atuais":[{"ticker":"","acao":"MANTER","motivo":"","pl_atual":"","recomendacao_saida":""}],"acoes_imediatas":[{"prioridade":1,"acao":"COMPRAR","ticker":"","nome":"","confluencia_score":0,"motivo":"","diverge_analise_individual":false,"justificativa_divergencia":"","valor_recomendado":0,"percentual_carteira":"0%","preco_entrada":"","stop_loss":"","alvo_30d":"","upside":"","risco_retorno":"1:2","urgencia":"ALTA"}],"alocacao_ideal":[{"ticker":"","nome":"","setor":"","valor":0,"percentual":"0%","motivo":""}],"nao_fazer_agora":[""],"proxima_revisao":"","mensagem_guru":""}`;
+{"resumo_mercado":"","humor_mercado":"FAVORAVEL","capital_total":`+cap+`,"capital_investido":`+capitalInvestido.toFixed(2)+`,"caixa_disponivel":`+caixaDisponivel.toFixed(2)+`,"reserva_caixa":`+reserva.toFixed(2)+`,"modo":"`+modo+`","posicoes_atuais":[{"ticker":"","acao":"MANTER","motivo":"","pl_atual":"","recomendacao_saida":""}],"acoes_imediatas":[{"prioridade":1,"acao":"COMPRAR","ticker":"","nome":"","confluencia_score":0,"motivo":"","diverge_analise_individual":false,"justificativa_divergencia":"","valor_recomendado":0,"percentual_carteira":"0%","urgencia":"ALTA"}],"alocacao_ideal":[{"ticker":"","nome":"","setor":"","valor":0,"percentual":"0%","motivo":""}],"nao_fazer_agora":[""],"proxima_revisao":"","mensagem_guru":""}`;
 }
 
 function buildBriefingPrompt(quotes, cap) {
@@ -2362,8 +2692,9 @@ function buildBriefingPrompt(quotes, cap) {
     const sn = p.stop_loss || null;
     const an = p.alvo || null;
     const varHoje = q?.change || "0";
-    const dStop = sn && atual ? (((atual - sn) / atual) * 100).toFixed(2) : "?";
-    const dAlvo = an && atual ? (((an - atual) / atual) * 100).toFixed(2) : "?";
+    const _dS = AtlasCore.distanceToStopPct(atual, sn), _dA = AtlasCore.distanceToTargetPct(atual, an);
+    const dStop = _dS === null ? "?" : _dS.toFixed(2);
+    const dAlvo = _dA === null ? "?" : _dA.toFixed(2);
     return p.ticker
       +": entrada=R$"+entrada.toFixed(2)
       +", atual=R$"+atual.toFixed(2)
@@ -2424,6 +2755,47 @@ const STEPS_A = ["Buscando cotacao...","Carregando fundamentos...","Calculando i
 const STEPS_G = ["Iniciando...","Buscando cotacoes...","Calculando capital...","Score pre-filtro...","Indicadores matematicos...","Travas e confluencia...","ATLAS consultando..."];
 const STEPS_B = ["Iniciando briefing...","Buscando cotacoes...","Analisando carteira..."];
 
+// Divergencias entre o numero do LLM e o oficial: ignoradas na tela, registradas aqui
+function logDivergences(list) {
+  if (!list || !list.length) return;
+  console.warn("[ATLAS][DIVERGENCE]", list);
+  try { const k = "atlas_divergence_log"; const cur = JSON.parse(localStorage.getItem(k) || "[]"); localStorage.setItem(k, JSON.stringify(cur.concat(list).slice(-300))); } catch(e) {}
+}
+// LLM so interpreta: numero do LLM e descartado; texto contraditorio e regenerado 1x e, se persistir, removido
+async function callClaudeGuarded(buildPrompt, geo, ticker) {
+  let data = await callClaude(buildPrompt(""));
+  logDivergences(AtlasCore.reconcileLLM(data, geo, ticker).divergences);
+  let review = AtlasCore.reviewLLMText(data, geo);
+  if (!review.ok) {
+    const bloqueios = review.issues.filter(x => x.severity === "BLOCK").map(x => x.issue).join(" | ");
+    logDivergences([AtlasCore.makeDivergence(ticker, "texto_llm", bloqueios, null, "regenerando 1x")]);
+    try {
+      const d2 = await callClaude(buildPrompt("\n\nCORRECAO OBRIGATORIA: sua resposta anterior contradisse os VALORES OFICIAIS ("+bloqueios+"). Reescreva o JSON respeitando EXATAMENTE os valores oficiais; nao cite numeros diferentes."));
+      logDivergences(AtlasCore.reconcileLLM(d2, geo, ticker).divergences);
+      data = d2; review = AtlasCore.reviewLLMText(d2, geo);
+    } catch(e) { console.warn("regeneracao falhou:", e.message); }
+    if (!review.ok) {
+      const san = AtlasCore.sanitizeLLMText(data, geo);
+      logDivergences(san.removed.map(r => AtlasCore.makeDivergence(ticker, "trecho_removido:"+r.path, r.sentence, null, r.issues.join("; "))));
+    }
+  }
+  const warns = AtlasCore.reviewLLMText(data, geo).issues.filter(x => x.severity === "WARN");
+  if (warns.length) logDivergences(warns.map(w => AtlasCore.makeDivergence(ticker, "aviso:"+w.path, w.issue, null, null)));
+  return data;
+}
+
+// As travas R/R e RSI exibidas na analise vem do calculo deterministico (calcTravas), nunca do booleano do LLM.
+// Demais travas do JSON (vol, idx, evt, conc, atr) ainda sao julgamento do LLM: pendencia registrada no relatorio.
+function applyDeterministicTravas(data, indicators, quote, geometry) {
+  if (!data) return data;
+  const tc = calcTravas(indicators, quote, null, geometry);
+  data.trav = data.trav || {};
+  data.trav.rr = !!tc.travas.rr;
+  data.trav.rsi = ("rsi" in tc.travas) ? !!tc.travas.rsi : false; // RSI indisponivel: nao aprova (e nao vira neutro)
+  data._travasIndisponiveis = tc.travasIndisponiveis;
+  return data;
+}
+
 async function analyze(tickerOverride) {
   const ticker = (tickerOverride || document.getElementById("tickerInput").value).trim().toUpperCase();
   if (!ticker) return;
@@ -2448,14 +2820,17 @@ async function analyze(tickerOverride) {
     fetchIbov(); fetchUSD(); // atualiza cache em background, sem bloquear
     let quote = quoteRaw;
     if (mp) quote = { price:mp, change:quote&&quote.change||"0.00", high:quote&&quote.high||mp, low:quote&&quote.low||mp, volume:quote&&quote.volume||0, prevClose:quote&&quote.prevClose||mp, market:quote&&quote.market||(ticker.match(/^[A-Z]{4}[0-9]{1,2}$/)?"B3":"NYSE/NASDAQ"), currency:quote&&quote.currency||(ticker.match(/^[A-Z]{4}[0-9]{1,2}$/)?"R$":"US$"), name:quote&&quote.name||ticker, source:"Manual" };
-    const data = await callClaude(buildAnalyzePrompt(ticker, quote, mp, indicators, fundamentals));
+    // Geometria canonica: UNICA fonte de preco/stop/alvos/R-R/medias para tela, prompt, travas e posicao
+    const geometry = AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators, asOf: quote?.time });
+    const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fundamentals, geometry) + extra, geometry, ticker);
     historyArr = [ticker, ...historyArr.filter(x=>x!==ticker)].slice(0,8);
     localStorage.setItem("ai_history", JSON.stringify(historyArr));
     renderHistory();
     clearInterval(iv);
     document.getElementById("loadA").style.display = "none";
+    applyDeterministicTravas(data, indicators, quote, geometry);
     // Salva ultima analise para pre-preencher abertura de posicao
-    window._ultimaAnalise = { data, quote, indicators, ticker, fundamentals };
+    window._ultimaAnalise = { data, quote, indicators, ticker, fundamentals, geometry };
     // Aviso fora do pregao
     const _agora = new Date();
     const _dia = _agora.getDay();
@@ -2464,7 +2839,7 @@ async function analyze(tickerOverride) {
     const _avisoEl = document.getElementById("avisoHorarioA");
     if (_avisoEl) _avisoEl.style.display = _foraPregao ? "block" : "none";
 
-    document.getElementById("resA").innerHTML = renderResult(data, quote, indicators);
+    document.getElementById("resA").innerHTML = renderResult(data, quote, indicators, geometry);
     document.getElementById("resA").style.display = "block";
     if (indicators && indicators.historico_recente) {
       setTimeout(() => renderCharts(indicators, 60), 300);
@@ -2587,9 +2962,13 @@ function buildAtlasScoreContext(ticker) {
 }
 
 // ─── RENDER ANALISE ───────────────────────────────────────────
-function renderResult(d, quote, indicators) {
+function renderResult(d, quote, indicators, geometry) {
+  const geo = geometry || AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind: indicators });
   if (!d) return '<div class="error-box">Sem dados para exibir</div>';
-  const sig = d.sinal || "AGUARDA";
+  // Integridade: PRE_DECISION_CHECK ja rodou na geometria. Estrutura impossivel/ausente bloqueia o sinal.
+  const _bloqueado = geo.integrityStatus === "ERRO_DE_INTEGRIDADE" || geo.integrityStatus === "DADOS_INSUFICIENTES";
+  if (geo.integrityStatus !== "OK") console.warn("[ATLAS][INTEGRIDADE]", d.ticker, geo.integrityStatus, geo.integrityErrors);
+  const sig = _bloqueado ? (geo.integrityStatus === "DADOS_INSUFICIENTES" ? "DADOS_INSUFICIENTES" : "ERRO_DE_INTEGRIDADE") : (d.sinal || "AGUARDA");
   const sigC = sig.includes("COMPRA") ? "var(--green)" : sig==="VENDA" ? "var(--red)" : "var(--yellow)";
   const hiColor = sigC;
   const cons = d.sis ? Object.values(d.sis).filter(s=>s.v===sig).length : 0;
@@ -2652,35 +3031,21 @@ function renderResult(d, quote, indicators) {
     +(d.prazo_recomendado?'<div style="font-family:Rajdhani,sans-serif;font-size:11px;font-weight:700;color:var(--cyan);text-align:center;margin-top:8px;background:rgba(0,200,255,.1);padding:4px 10px;border-radius:3px;">PRAZO: '+d.prazo_recomendado+' DIAS</div>':"")
     +'</div>'
     +'<div style="background:var(--card);border:1px solid var(--hi);padding:18px;">'
-    +kv("PRECO REAL",d.preco,"var(--blue)")
-    +kv("STOP LOSS",d.stop,"var(--red)")
-    +kv("DOWNSIDE",d.downside,"var(--red)")
+    // TODOS os numeros abaixo vem de analysisGeometry (nucleo). Nada vem do JSON do LLM.
     +(()=>{
-      // Calcula R/R diretamente dos valores exibidos (stop e alvo) para garantir consistencia
-      // Notacao padrao: 1:X onde X = retorno por unidade de risco
-      const preco = parseFloat(d.preco)||0;
-      const stop = parseFloat(d.stop)||0;
-      const a15 = parseFloat(d.alvo_preco_15d||d.alvo30)||0;
-      const a30 = parseFloat(d.alvo_preco_30d||d.alvo60)||0;
-      const risco = preco > stop ? preco - stop : 0;
-      const rr15 = (risco > 0 && a15 > preco) ? "1:"+(( a15-preco)/risco).toFixed(2) : null;
-      const rr30 = (risco > 0 && a30 > preco) ? "1:"+((a30-preco)/risco).toFixed(2) : null;
-      const rrStr = rr15 && rr30 ? rr15+" (15d) | "+rr30+" (30d)"
-                  : rr15 ? rr15
-                  : rr30 ? rr30
-                  : d.rr || "--";
-      return kv("RISCO/RETORNO", rrStr, "var(--yellow)");
-    })()
-    +(()=>{
-      const preco = parseFloat(d.preco)||0;
-      const a15 = (d.prev&&d.prev[1])?d.prev[1].a:(d.alvo_preco_15d||d.alvo30);
-      const a30 = (d.prev&&d.prev[2])?d.prev[2].a:(d.alvo_preco_30d||d.alvo60);
-      const up15 = (preco&&a15) ? ((parseFloat(a15)-preco)/preco*100).toFixed(2)+"%" : (d.prev&&d.prev[1])?d.prev[1].u:"";
-      const up30 = (preco&&a30) ? ((parseFloat(a30)-preco)/preco*100).toFixed(2)+"%" : (d.prev&&d.prev[2])?d.prev[2].u:"";
-      return kv("ALVO 15D",a15,"var(--green)")
-        +kv("UPSIDE 15D",up15,"var(--green)")
-        +kv("ALVO 30D",a30,"var(--green)")
-        +kv("UPSIDE 30D",up30,"var(--green)");
+      const n2 = (v) => v === null || v === undefined ? "N/D" : v.toFixed(2);
+      const gov = AtlasCore.governingHorizon(geo, d.prazo_recomendado);
+      return kv("PRECO REAL",n2(geo.currentPrice)+(geo.priceSource!=="QUOTE"?" (ult. fechamento)":""),"var(--blue)")
+        +kv("STOP LOSS",n2(geo.stopPrice),"var(--red)")
+        +kv("DOWNSIDE",AtlasCore.fmtPct(geo.downsidePct),"var(--red)")
+        +kv("REWARD/RISK 15D"+(gov.horizon==="15D"?" (governa)":""),AtlasCore.fmtRewardRisk(geo.rewardRisk15d),"var(--yellow)")
+        +kv("REWARD/RISK 30D"+(gov.horizon==="30D"?" (governa)":""),AtlasCore.fmtRewardRisk(geo.rewardRisk30d),"var(--yellow)")
+        +kv("ALVO 15D",n2(geo.target15d),"var(--green)")
+        +kv("UPSIDE 15D",AtlasCore.fmtPct(geo.upside15dPct),"var(--green)")
+        +kv("ALVO 30D",n2(geo.target30d),"var(--green)")
+        +kv("UPSIDE 30D",AtlasCore.fmtPct(geo.upside30dPct),"var(--green)")
+        +kv("MEDIAS","MM9 "+geo.priceVsMm9+" | MM21 "+geo.priceVsMm21+" | MM50 "+geo.priceVsMm50+" | MM200 "+geo.priceVsMm200+" ("+geo.mmStack+")","var(--cyan)")
+        +(geo.integrityStatus!=="OK"?kv("INTEGRIDADE",geo.integrityStatus+": "+geo.integrityErrors.join(" | "),"var(--red)"):"");
     })()
     +'</div></div>';
 
@@ -2722,7 +3087,7 @@ function renderResult(d, quote, indicators) {
     +'<div style="display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin-bottom:10px;">'
     +[
       ["RSI POND.", indicators.indicadores?.rsi?.rsi_ponderado, indicators.indicadores?.rsi?.zona==="SOBRECOMPRADO"?"var(--red)":indicators.indicadores?.rsi?.zona==="SOBREVENDIDO"?"var(--green)":"var(--yellow)"],
-      ["TENDENCIA", indicators.tendencia, indicators.tendencia?.includes("ALTA")?"var(--green)":indicators.tendencia?.includes("BAIXA")?"var(--red)":"var(--yellow)"],
+      ["TENDENCIA", geo.trend, geo.trend?.includes("ALTA")?"var(--green)":geo.trend?.includes("BAIXA")?"var(--red)":"var(--yellow)"],
       ["MACD", indicators.indicadores?.macd?.trend, indicators.indicadores?.macd?.trend==="ALTA"?"var(--green)":"var(--red)"],
       ["VOLUME", indicators.indicadores?.volume?.status, "var(--sub)"],
       ["MM9", indicators.indicadores?.medias?.mm9, "var(--sub)"],
@@ -2864,7 +3229,7 @@ function analisarSetores(resultadosTravas, indicadoresRadar, quotesRadar) {
     const scoreAlto = ativos.filter(t => (indicadoresRadar[t]?.confluencia?.score||0) >= 65);
     const bloqueadosPorRR = scoreAlto.filter(t => {
       const tr = resultadosTravas[t];
-      return tr && !tr.passou && tr.criticasFalhas?.includes("rr") && parseFloat(tr.rrReal||0) > 0.3;
+      return tr && !tr.passou && tr.criticasFalhas?.includes("rr") && tr.geometry?.rewardRisk30d != null && tr.geometry.rewardRisk30d > 0.3;
     });
 
     // Alerta quando 2+ ativos do mesmo setor com score alto bloqueados por R/R
@@ -2872,7 +3237,7 @@ function analisarSetores(resultadosTravas, indicadoresRadar, quotesRadar) {
       const detalhes = bloqueadosPorRR.map(t => {
         const q = quotesRadar[t];
         const score = indicadoresRadar[t]?.confluencia?.score||0;
-        const rr = parseFloat(resultadosTravas[t]?.rrReal||0);
+        const rr = resultadosTravas[t]?.geometry?.rewardRisk30d ?? null; // 30D governa a trava
         return { ticker: t, score, rr, variacao: q?.change };
       });
       const scoreMedio = Math.round(detalhes.reduce((a,d)=>a+d.score,0)/detalhes.length);
@@ -2991,15 +3356,15 @@ async function runRadar() {
 
     // QUASE APROVADO: falhou em apenas 1 trava critica por margem pequena
     const criticasFalhas = trava.criticasFalhas || [];
-    const rrReal = parseFloat(trava.rrReal || 0);
-    const margemRR = rrReal > 0 ? (rrReal / 1.5) : 0;
+    const rrReal = trava.geometry?.rewardRisk30d ?? null;
+    const margemRR = rrReal !== null && rrReal > 0 ? (rrReal / 1.5) : 0;
     const quaseRR = criticasFalhas.length === 1 && criticasFalhas[0] === "rr" && margemRR >= 0.75;
     const quaseOutro = criticasFalhas.length === 1 && criticasFalhas[0] !== "rr" && trava.secundariasAprovadas >= 3;
     const isQuase = (quaseRR || quaseOutro) && score >= 55;
     if (isQuase) {
       resultadosTravas[t].quaseAprovado = true;
       resultadosTravas[t].motivoQuase = quaseRR
-        ? "R/R "+rrReal.toFixed(2)+" (minimo 1.5 - falta "+(1.5-rrReal).toFixed(2)+")"
+        ? "Reward/Risk 30D "+AtlasCore.fmtRewardRisk(rrReal)+" (minimo 1,50 : 1 - falta "+(1.5-rrReal).toFixed(2).replace(".",",")+")"
         : "Trava "+criticasFalhas[0]+" por margem pequena";
     }
 
@@ -3064,6 +3429,12 @@ async function runRadar() {
   document.getElementById("stepsR").innerHTML = steps(STEPS_R, 5);
   try {
     const data = await callClaude(buildRadarPrompt(candidatosFinais, quotes, indicadoresRadar, [...quaseAprovadosTravas.slice(0,5), ...emObservacaoTravas.slice(0,3)], resultadosTravas));
+    // POST_LLM_CHECK do Radar: numeros do LLM nunca exibidos (render usa geometria); texto contraditorio e removido e registrado
+    (data?.ops || []).forEach(op => {
+      const g = resultadosTravas[op.ticker]?.geometry; if (!g) return;
+      const r = AtlasCore.sanitizeFields(op, ["razao","risco","cat","ref"], g);
+      logDivergences(r.removed.map(x => AtlasCore.makeDivergence(op.ticker, "trecho_removido_radar:"+x.path, x.sentence, null, x.issues.join("; "))));
+    });
     document.getElementById("loadR").style.display = "none";
     // Widget Medo/Ganancia
     const mgWidget = window._medoGanancia ? (() => {
@@ -3096,6 +3467,8 @@ function renderRadar(d, quotes, indicators) {
   const ops = (d.ops||[]).map((op,i) => {
     const q = quotes[op.ticker];
     const ind = indicators[op.ticker];
+    // geometria oficial (mesmo objeto da trava). Nenhum numero de R/R, stop, alvo ou upside vem do LLM.
+    const g = resultadosTravas[op.ticker]?.geometry || AtlasCore.buildAnalysisGeometry({ price: q?.price, ind });
     const conf = op.confluencia || ind?.confluencia?.score || 0;
     const sm = op.smart_money || ind?.smart_money?.score || 0;
     const confC = conf>=75?"var(--green)":conf>=60?"#88ff44":conf>=45?"var(--yellow)":"var(--red)";
@@ -3120,16 +3493,16 @@ function renderRadar(d, quotes, indicators) {
       +'<div style="display:flex;gap:12px;font-family:monospace;font-size:9px;flex-wrap:wrap;">'
       +'<span style="color:'+confC+'">CONF:'+conf+'</span>'
       +(sm?'<span style="color:var(--cyan)">SM:'+sm+'</span>':"")
-      +(op.rr?'<span style="color:var(--yellow)">'+op.rr+'</span>':"")+'</div></div>'
+      +'<span style="color:var(--yellow)">R/R 30D (governa): '+AtlasCore.fmtRewardRisk(g.rewardRisk30d)+' | 15D: '+AtlasCore.fmtRewardRisk(g.rewardRisk15d)+'</span>'+'</div></div>'
       +'<div style="text-align:right;">'
       +(q?'<div style="font-family:Rajdhani,sans-serif;font-size:16px;font-weight:700">'+(q.currency||"R$")+" "+q.price+'</div>'
         +'<div style="font-family:monospace;font-size:9px;color:'+(parseFloat(q.change)>=0?"var(--green)":"var(--red)")+'">'+(parseFloat(q.change)>=0?"+":"")+q.change+'%</div>':"")
       +(op.prazo?'<div style="font-family:monospace;font-size:8px;color:var(--dim);margin-top:4px">'+op.prazo+'</div>':"")+'</div></div>'
       +(op.razao?'<div style="font-family:monospace;font-size:9px;color:var(--sub);line-height:1.6;margin-top:10px;padding-top:10px;border-top:1px solid var(--border)">'+op.razao+'</div>':"")
       +'<div style="display:flex;gap:16px;margin-top:10px;font-family:monospace;font-size:9px;">'
-      +(op.stop?'<span style="color:var(--red)">STOP: '+op.stop+'</span>':"")
-      +(op.alvo?'<span style="color:var(--green)">ALVO: '+op.alvo+'</span>':"")
-      +(op.up?'<span style="color:var(--green)">UPSIDE: '+op.up+'</span>':"")+'</div>'
+      +(g.stopPrice!==null?'<span style="color:var(--red)">STOP: '+g.stopPrice.toFixed(2)+' ('+AtlasCore.fmtPct(g.downsidePct)+')</span>':"")
+      +(g.target30d!==null?'<span style="color:var(--green)">ALVO 30D: '+g.target30d.toFixed(2)+'</span>':"")
+      +(g.upside30dPct!==null?'<span style="color:var(--green)">UPSIDE 30D: '+AtlasCore.fmtPct(g.upside30dPct)+'</span>':"")+'</div>'
       +'<div style="margin-top:8px;"><button onclick="document.getElementById(\'tickerInput\').value=\''+op.ticker+'\';showTab(\'analisar\');setTimeout(()=>analyze(),100);" style="font-family:Rajdhani,sans-serif;font-size:10px;font-weight:700;color:var(--green);background:rgba(0,255,136,.1);border:1px solid rgba(0,255,136,.3);padding:6px 12px;cursor:pointer;">VER ANALISE</button></div>'
       +'</div>';
   }).join("");
@@ -3185,7 +3558,7 @@ function renderRadar(d, quotes, indicators) {
           '<div style="background:rgba(0,0,0,.3);padding:6px 10px;font-family:monospace;font-size:9px;">'
           +'<span style="color:#ff9900;font-weight:700;">'+d.ticker+'</span>'
           +' score:'+d.score
-          +' R/R:'+d.rr.toFixed(2)
+          +' R/R 30D:'+AtlasCore.fmtRewardRisk(d.rr)
           +(d.variacao?' hoje:'+(parseFloat(d.variacao)>=0?'+':'')+d.variacao+'%':'')
           +'</div>'
         ).join("")
@@ -3206,9 +3579,8 @@ function renderMonitorSection() {
     +monitorList.map(m => {
       const q = quotesRadar[m.ticker];
       const precoAtual = q?.price;
-      const distGatilho = precoAtual && m.gatilho
-        ? ((m.gatilho - precoAtual) / precoAtual * 100).toFixed(2)
-        : null;
+      const _dg = AtlasCore.distanceToTargetPct(precoAtual, m.gatilho);
+      const distGatilho = _dg === null ? null : _dg.toFixed(2);
       const volAtual = indicadoresRadar[m.ticker]?.indicadores?.volume?.ratio;
       const volOk = volAtual && volAtual >= m.vol_min;
       const precoOk = precoAtual && precoAtual >= m.gatilho;
@@ -3356,9 +3728,16 @@ async function guruMontar() {
 
   try {
     const data = await callClaude(buildGuruPrompt(quotes, cap, indicadoresGuruFiltrado, travasGuru));
+    const geomsGuru = {}; Object.keys(travasGuru).forEach(t => { if (travasGuru[t]?.geometry) geomsGuru[t] = travasGuru[t].geometry; });
+    window._geomsGuru = geomsGuru;
+    (data?.acoes_imediatas || []).forEach(a => {
+      const g = geomsGuru[a.ticker]; if (!g) return;
+      const r = AtlasCore.sanitizeFields(a, ["motivo","justificativa_divergencia"], g);
+      logDivergences(r.removed.map(x => AtlasCore.makeDivergence(a.ticker, "trecho_removido_guru:"+x.path, x.sentence, null, x.issues.join("; "))));
+    });
     si = 6; document.getElementById("stepsG").innerHTML = steps(STEPS_G, si);
     document.getElementById("loadG").style.display = "none";
-    document.getElementById("resG").innerHTML = renderGuruResult(data);
+    document.getElementById("resG").innerHTML = renderGuruResult(data, window._geomsGuru);
     document.getElementById("resG").style.display = "block";
   } catch(e) {
     document.getElementById("loadG").style.display = "none";
@@ -3770,8 +4149,9 @@ function buildChatContext() {
       const q = portfolioQuotes[p.ticker];
       const atual = q ? q.price : parseFloat(p.preco_medio);
       const pl = ((atual - p.preco_medio) / p.preco_medio * 100).toFixed(2);
-      const dStop = p.stop_loss ? (((atual - p.stop_loss)/atual)*100).toFixed(1) : "?";
-      const dAlvo = p.alvo ? (((p.alvo - atual)/atual)*100).toFixed(1) : "?";
+      const _dS = AtlasCore.distanceToStopPct(atual, p.stop_loss), _dA = AtlasCore.distanceToTargetPct(atual, p.alvo);
+      const dStop = _dS === null ? "?" : _dS.toFixed(1);
+      const dAlvo = _dA === null ? "?" : _dA.toFixed(1);
       return p.ticker+": "+p.quantidade_atual+" acoes | entrada R$"+parseFloat(p.preco_medio).toFixed(2)
         +" | atual R$"+(atual||0).toFixed(2)+" | PL "+pl+"%"
         +" | stop R$"+(p.stop_loss||"?")+" (dist "+dStop+"%)"
@@ -3880,7 +4260,8 @@ function renderBriefing(d) {
     +(d.mensagem_guru?'<div style="background:linear-gradient(135deg,rgba(0,255,136,.05),rgba(0,170,255,.05));border:1px solid rgba(0,255,136,.15);padding:16px 20px;margin-top:14px;font-family:monospace;font-size:10px;color:var(--sub);line-height:1.8;font-style:italic;">"'+d.mensagem_guru+'"</div>':"");
 }
 
-function renderGuruResult(d) {
+function renderGuruResult(d, geoms) {
+  geoms = geoms || {};
   if (!d) return '<div class="error-box">Sem dados do Guru</div>';
 
   const humorC = d.humor_mercado==="FAVORAVEL"?"var(--green)":d.humor_mercado==="DESFAVORAVEL"?"var(--red)":"var(--yellow)";
@@ -3922,11 +4303,13 @@ function renderGuruResult(d) {
           +'</div>'
           +'<div style="font-family:monospace;font-size:9px;color:var(--sub);line-height:1.6;margin-bottom:8px;">'+a.motivo+'</div>'
           +'<div style="display:flex;gap:16px;font-family:monospace;font-size:9px;flex-wrap:wrap;">'
-          +(a.preco_entrada?'<span>ENTRADA: '+a.preco_entrada+'</span>':"")
-          +(a.stop_loss?'<span style="color:var(--red)">STOP: '+a.stop_loss+'</span>':"")
-          +(a.alvo_30d?'<span style="color:var(--green)">ALVO: '+a.alvo_30d+'</span>':"")
-          +(a.upside?'<span style="color:var(--green)">UPSIDE: '+a.upside+'</span>':"")
-          +(a.risco_retorno?'<span style="color:var(--yellow)">R/R: '+a.risco_retorno+'</span>':"")
+          +(geoms[a.ticker]?(()=>{ const g = geoms[a.ticker];
+            return '<span>ENTRADA: '+(g.currentPrice??"N/D")+'</span>'
+              +'<span style="color:var(--red)">STOP: '+(g.stopPrice??"N/D")+' ('+AtlasCore.fmtPct(g.downsidePct)+')</span>'
+              +'<span style="color:var(--green)">ALVO 30D: '+(g.target30d??"N/D")+'</span>'
+              +'<span style="color:var(--green)">UPSIDE 30D: '+AtlasCore.fmtPct(g.upside30dPct)+'</span>'
+              +'<span style="color:var(--yellow)">R/R 30D (governa): '+AtlasCore.fmtRewardRisk(g.rewardRisk30d)+' | 15D: '+AtlasCore.fmtRewardRisk(g.rewardRisk15d)+'</span>'; })()
+            :'<span style="color:var(--dim)">GEOMETRIA N/D (ativo sem indicadores)</span>')
           +(a.valor_recomendado?'<span>VALOR: R$ '+(typeof a.valor_recomendado==="number"?a.valor_recomendado.toLocaleString("pt-BR"):"")+'</span>':"")
           +'</div>'
           +'</div>';
@@ -4009,21 +4392,21 @@ function abrirPosicaoDaAnalise() {
   const a = window._ultimaAnalise;
   if (!a) { alert("Nenhuma analise disponivel. Analise um ativo primeiro."); return; }
 
-  const { data, quote, indicators, ticker } = a;
+  const { data, quote, indicators, ticker, geometry } = a;
 
   // Extrai dados da analise
-  const preco = quote?.price || data.preco || "";
-  const stop = data.stop || indicators?.gestao_risco?.stop_sugerido || "";
-  const prazo = data.prazo_recomendado || (data.prev?.find(p => p.d === 15) ? 15 : (data.prev?.[1]?.d || 15));
-  // Usa o alvo correspondente ao prazo recomendado (15 ou 30 dias)
-  const alvo = prazo >= 30
-    ? (data.alvo_preco_30d || data.alvo60 || indicators?.gestao_risco?.alvo_sugerido || "")
-    : (data.alvo_preco_15d || data.alvo30 || indicators?.gestao_risco?.alvo_sugerido || "");
+  // Preco, stop e alvo vem da geometria canonica (mesmos valores exibidos na analise). Nada do JSON do LLM.
+  const prazo = data.prazo_recomendado || 15;
+  const gov = AtlasCore.governingHorizon(geometry, prazo);
+  if (geometry.integrityStatus === "ERRO_DE_INTEGRIDADE" || geometry.integrityStatus === "DADOS_INSUFICIENTES") { alert("Estrutura de preco/stop/alvo invalida ("+geometry.integrityStatus+"): nao e possivel abrir posicao a partir desta analise."); return; }
+  const preco = geometry.currentPrice ?? "";
+  const stop = geometry.stopPrice ?? "";
+  const alvo = gov.target ?? "";
   const score = data.score || "";
   const sinal = data.sinal || "";
 
   // Setup original - monta a partir dos indicadores
-  const tend = data.tec?.tend || indicators?.tendencia || "";
+  const tend = geometry.trend !== "UNKNOWN" ? geometry.trend : "";
   const rsi = data.tec?.rsi || indicators?.indicadores?.rsi?.rsi_ponderado || "";
   const macd = data.tec?.macd || indicators?.indicadores?.macd?.crossover || "";
   const candle = indicators?.candle_pattern?.pattern || "";
@@ -4565,8 +4948,10 @@ function renderPortfolio() {
         const cur = (p.mercado||"B3").includes("NYSE") || (p.mercado||"B3").includes("NASDAQ") ? "US$" : "R$";
         const stopN = p.stop_loss || null;
         const alvoN = p.alvo || null;
-        const dStop = stopN && atual ? ((atual - stopN) / atual * 100).toFixed(2) : null;
-        const dAlvo = alvoN && atual ? ((alvoN - atual) / atual * 100).toFixed(2) : null;
+        // Monitor/carteira: niveis da operacao via nucleo; R/R persistido NUNCA e usado (op.rr removido)
+        const _og = AtlasCore.operationGeometry(p, atual);
+        const dStop = _og.distToStopPct === null ? null : _og.distToStopPct.toFixed(2);
+        const dAlvo = _og.distToTargetPct === null ? null : _og.distToTargetPct.toFixed(2);
         const dataEntrada = p.data_entrada ? new Date(p.data_entrada) : null;
         const diasAberto = dataEntrada ? Math.round((new Date() - dataEntrada) / (1000*60*60*24)) : null;
         const prazoOrig = p.prazo_dias || 15;
