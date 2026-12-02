@@ -95,7 +95,7 @@ export default async function handler(req, res) {
       const rsi5 = calcRSI(c, 5);
       const rsi9 = calcRSI(c, 9);
       const rsi14 = calcRSI(c, 14);
-      const rsiPond = rsi5&&rsi9&&rsi14 ? parseFloat((rsi5*0.40+rsi9*0.35+rsi14*0.25).toFixed(2)) : null;
+      const rsiPond = (rsi5!=null&&rsi9!=null&&rsi14!=null) ? parseFloat((rsi5*0.40+rsi9*0.35+rsi14*0.25).toFixed(2)) : null;
 
       // MACD
       const macdVals = [];
@@ -229,7 +229,7 @@ export default async function handler(req, res) {
         confluencia: { score: confScore, direcao: confDirecao, pontos_alta: pontosAlta, pontos_baixa: pontosBaixa },
         smart_money: { score: smScore, money_flow_index: mfIndex, volume_ratio_5d: volRatio5d },
         indicadores: {
-          rsi: { rsi5, rsi9, rsi14, rsi_ponderado: rsiPond, zona: rsiPond>70?"SOBRECOMPRADO":rsiPond<30?"SOBREVENDIDO":"NEUTRO" },
+          rsi: { rsi5, rsi9, rsi14, rsi_ponderado: rsiPond, zona: rsiPond==null?"INDISPONIVEL":rsiPond>70?"SOBRECOMPRADO":rsiPond<30?"SOBREVENDIDO":"NEUTRO" },
           macd,
           medias: { mm9, mm21, mm50, mm200, acimaMM50, acimaMM200 },
           bollinger,
@@ -237,7 +237,7 @@ export default async function handler(req, res) {
           vwap: vwapVal ? { vwap: vwapVal, diferenca_pct: parseFloat(((precoAtual-vwapVal)/vwapVal*100).toFixed(2)), acima: precoAtual>vwapVal, sinal: precoAtual>vwapVal?"INSTITUCIONAL_COMPRANDO":"INSTITUCIONAL_VENDENDO" } : null,
           volume: { atual: v[n-1], media20: Math.round(avgVol), ratio: volRatio, status: volRatio>2?"EXPLOSIVO":volRatio>1.5?"MUITO_ACIMA":volRatio>1?"ACIMA":volRatio>0.7?"NORMAL":"ABAIXO" },
         },
-        suporte_resistencia: { suporte, resistencia, distResist, distSuport, rr_natural: rrNatural },
+        suporte_resistencia: { suporte, resistencia, distResist, distSuport }, // rr_natural removido do payload (Fase 1)
         kelly_criterion: { half_kelly: parseFloat(kelly.toFixed(2)), recomendado: parseFloat((kelly/2).toFixed(2)) },
         gestao_risco: {
           stop_sugerido: parseFloat((precoAtual-2*atr).toFixed(4)),
