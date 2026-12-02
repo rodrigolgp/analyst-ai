@@ -1,3 +1,6 @@
+
+// B3 aberta (10h-17h BRT, seg-sex): volume parcial NAO normalizado por horario nao entra no score
+function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<=17; }
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -239,7 +242,7 @@ export default async function handler(req, res) {
         else if (bollinger.position==="ACIMA_BANDA_SUPERIOR"){sinais.push("BOLLINGER_SOBRECOMPRADO");pontosBaixa+=2;}
         if (bollinger.squeeze){sinais.push("BOLLINGER_SQUEEZE");pontosAlta++;}
       }
-      if (volume&&(volume.status==="EXPLOSIVO"||volume.status==="MUITO_ACIMA")){sinais.push("VOLUME_CONFIRMADOR");pontosAlta++;}
+      if (!b3Aberto()&&volume&&(volume.status==="EXPLOSIVO"||volume.status==="MUITO_ACIMA")){sinais.push("VOLUME_CONFIRMADOR");pontosAlta++;}
       if (vwap){if(vwap.acima){sinais.push("ACIMA_VWAP");pontosAlta+=2;}else{sinais.push("ABAIXO_VWAP");pontosBaixa+=2;}}
       // v1.2: a tendencia (string antiga) NAO entra mais no score/ranking. A estrutura de tendencia
       // (trendShort/Medium/Long/Regime) e calculada no nucleo deterministico do front (engine-core).
