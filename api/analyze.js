@@ -11,7 +11,7 @@ export default async function handler(req, res) {
   if (!apiKey) return res.status(500).json({ error: "ANTHROPIC_API_KEY not configured" });
 
   try {
-    const { prompt, raw } = req.body;
+    const { prompt, raw, web } = req.body;
     if (!prompt) return res.status(400).json({ error: "prompt required" });
 
     const response = await fetch("https://api.anthropic.com/v1/messages", {
@@ -23,8 +23,10 @@ export default async function handler(req, res) {
       },
       body: JSON.stringify({
         model: "claude-haiku-4-5-20251001",
-        max_tokens: raw ? 800 : 2000,
+        max_tokens: web ? 3000 : (raw ? 800 : 2000),
         messages: [{ role: "user", content: prompt }],
+        // busca web real (investigacao de eventos e fallback fundamental). Requer web search habilitado na org Anthropic.
+        ...(web ? { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 6 }] } : {}),
       }),
     });
 
@@ -32,7 +34,7 @@ export default async function handler(req, res) {
     if (!response.ok) return res.status(response.status).json({ error: text });
 
     const data = JSON.parse(text);
-    const responseText = data.content?.[0]?.text || "";
+    const responseText = (data.content || []).filter(b => b.type === "text").map(b => b.text).join("\n") || "";
     return res.status(200).json({ text: responseText });
 
   } catch(e) {
