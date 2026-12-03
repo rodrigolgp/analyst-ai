@@ -1596,7 +1596,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (feat.boll) { add(feat.boll.upper, 'BOLLINGER_UPPER', 0.8); add(feat.boll.lower, 'BOLLINGER_LOWER', 0.8); }
     add(feat.vwap20, 'VWAP20', 0.7); if (extra.sr) { add(extra.sr.resistencia, 'BACKEND_SR', 1.5); add(extra.sr.suporte, 'BACKEND_SR', 1.5); }
     c.sort((a, b) => a.price - b.price); const cl = [];
-    c.forEach(x => { const last = cl[cl.length - 1]; if (last && (x.price / last.price - 1) * 100 <= LEVEL_TOL_PCT) { last.items.push(x); } else cl.push({ items: [x] }); });
+    c.forEach(x => { const last = cl[cl.length - 1]; let join = false; if (last) { const wsum = last.items.reduce((s, i) => s + i.w, 0), cp = last.items.reduce((s, i) => s + i.price * i.w, 0) / wsum; join = Math.abs(x.price / cp - 1) * 100 <= LEVEL_TOL_PCT; } if (join) last.items.push(x); else cl.push({ items: [x] }); }); // referencia = preco medio ponderado do cluster (nao existe last.price)
     const lv = cl.map(g => { const w = g.items.reduce((s, x) => s + x.w, 0), px = g.items.reduce((s, x) => s + x.price * x.w, 0) / w, bonus = g.items.some(x => x.recent) ? 0.5 : 0, st = w + bonus, top = g.items.slice().sort((a, b) => b.w - a.w)[0].kind;
       return { price: rnd(px, 4), source: top, sources: g.items.map(x => x.kind).filter((k, i, a) => a.indexOf(k) === i), strength: rnd(st, 2), strengthLabel: st >= LEVEL_STRONG ? 'STRONG' : st >= LEVEL_MODERATE ? 'MODERATE' : 'WEAK', distancePct: rnd((px / p - 1) * 100, 2) }; });
     const R = lv.filter(x => x.price > p * 1.001).sort((a, b) => a.price - b.price), S = lv.filter(x => x.price < p * 0.999).sort((a, b) => b.price - a.price);
@@ -1847,11 +1847,11 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // exibicao: NUNCA "X% de chance" antes de CALIBRATED
   function displayConfidence(pred, n, calib) {
     const st = calibrationStatus(n); if (!pred || pred.confidenceRaw === null || pred.confidenceRaw === undefined) return { status: st, text: 'indisponivel' };
-    if (st === 'CALIBRATED' && calib && num(calib.pUp) !== null) return { status: st, text: 'P(ALTA ' + pred.horizon + 'D) ~ ' + Math.round(calib.pUp * 100) + '% (amostra ' + n + ')' };
+    if (st === 'CALIBRATED' && calib && num(calib.pDirectionCorrect) !== null) return { status: st, metric: 'P_DIRECTION_CORRECT', text: 'Confianca calibrada da direcao (' + pred.direction + ' ' + pred.horizon + 'D): ' + Math.round(calib.pDirectionCorrect * 100) + '% (amostra ' + n + '; NAO e P(ALTA))' };
     return { status: st, text: 'confidenceRaw ' + pred.confidenceRaw + ' (' + st + ', amostra ' + n + '; NAO e probabilidade)' };
   }
-  // posterior Beta(1,1) simples sobre acertos direcionais, so se CALIBRATED
-  function calibratedPosterior(hits, n) { if (calibrationStatus(n) !== 'CALIBRATED') return { status: calibrationStatus(n), pUp: null }; return { status: 'CALIBRATED', pUp: (hits + 1) / (n + 2), n }; }
+  // Posterior Beta(1,1) da TAXA DE ACERTO DIRECIONAL (P_DIRECTION_CORRECT) - NAO e P(ALTA). P(UP|score band)/P(DOWN|..)/P(NEUTRAL|..) ficam para fase posterior.
+  function calibratedPosterior(hits, n) { if (calibrationStatus(n) !== 'CALIBRATED') return { status: calibrationStatus(n), pDirectionCorrect: null }; return { status: 'CALIBRATED', metric: 'P_DIRECTION_CORRECT', pDirectionCorrect: (hits + 1) / (n + 2), n }; }
 
 
   // ---------- bloco oficial da Fase 2 para o prompt e para o post-check (o LLM so explica) ----------
