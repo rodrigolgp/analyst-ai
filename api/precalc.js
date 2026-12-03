@@ -235,7 +235,7 @@ export default async function handler(req, res) {
           bollinger,
           atr,
           vwap: vwapVal ? { vwap: vwapVal, diferenca_pct: parseFloat(((precoAtual-vwapVal)/vwapVal*100).toFixed(2)), acima: precoAtual>vwapVal, sinal: precoAtual>vwapVal?"INSTITUCIONAL_COMPRANDO":"INSTITUCIONAL_VENDENDO" } : null,
-          volume: { atual: v[n-1], media20: Math.round(avgVol), ratio: volRatio, status: volRatio>2?"EXPLOSIVO":volRatio>1.5?"MUITO_ACIMA":volRatio>1?"ACIMA":volRatio>0.7?"NORMAL":"ABAIXO" },
+          volume: { unit: "SHARES", atual: v[n-1], media20: Math.round(avgVol), ratio: volRatio, status: volRatio>2?"EXPLOSIVO":volRatio>1.5?"MUITO_ACIMA":volRatio>1?"ACIMA":volRatio>0.7?"NORMAL":"ABAIXO" },
         },
         suporte_resistencia: { suporte, resistencia, distResist, distSuport }, // rr_natural removido do payload (Fase 1)
         kelly_criterion: { half_kelly: parseFloat(kelly.toFixed(2)), recomendado: parseFloat((kelly/2).toFixed(2)) },
