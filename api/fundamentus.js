@@ -37,6 +37,9 @@ export default async function handler(req, res) {
           roa: fin.returnOnAssets ? parseFloat((fin.returnOnAssets*100).toFixed(2)) : null,
           margem_liquida: fin.profitMargins ? parseFloat((fin.profitMargins*100).toFixed(2)) : null,
           margem_ebitda: fin.ebitdaMargins ? parseFloat((fin.ebitdaMargins*100).toFixed(2)) : null,
+          // Referencias independentes (TTM, R$ milhoes) usadas SO como banda de sanidade (FLAG_OUTLIER); nunca entram no score
+          receita_ttm_mi: fin.totalRevenue ? parseFloat((fin.totalRevenue/1e6).toFixed(1)) : null,
+          ebitda_ttm_mi: fin.ebitda ? parseFloat((fin.ebitda/1e6).toFixed(1)) : null,
           // Dividendos
           dy: stats.dividendYield ? parseFloat((stats.dividendYield*100).toFixed(2)) : null,
           // Divida
