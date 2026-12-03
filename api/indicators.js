@@ -330,6 +330,7 @@ export default async function handler(req, res) {
     else if (!acimaMM50&&!acimaMM200&&!mm9acimaMM21) tendencia="BAIXA_FORTE";
     else if (!acimaMM50&&!mm9acimaMM21) tendencia="BAIXA";
     const volume={
+      unit:"SHARES", // Yahoo chart: volume em ACOES (nao lotes); numerador/denominador sempre na mesma unidade
       atual:v[n-1],
       media20:Math.round(avgVol),
       ratio:volRatio,
