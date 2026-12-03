@@ -64,7 +64,7 @@ export default async function handler(req, res) {
     const sym = isB3 ? `${ticker}.SA` : ticker;
     try {
       const r = await fetch(
-        `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=200d`,
+        `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=2y`,
         { headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0" } }
       );
       if (!r.ok) return null;
@@ -244,7 +244,7 @@ export default async function handler(req, res) {
           alvo_sugerido: parseFloat((precoAtual+3*atr).toFixed(4)),
           atr_pct: parseFloat((atr/precoAtual*100).toFixed(2)),
         },
-        historico_recente: validData.slice(-5),
+        historico_recente: validData.slice(-300), // Fase 2: >= 200 barras (MM200/estrutura/previsao)
         cached_at: new Date().toISOString(),
       };
     } catch(e) {
