@@ -1,6 +1,8 @@
 
 // B3 aberta (10h-17h BRT, seg-sex): volume parcial NAO normalizado por horario nao entra no score
 function b3Aberto(){ const d=new Date(Date.now()-3*3600*1000); const h=d.getUTCHours()+d.getUTCMinutes()/60, w=d.getUTCDay(); return w>=1&&w<=5&&h>=10&&h<18.5; } // 10:00-18:30 BRT: regular+call+after; volume do dia so consolida depois
+// Fase 2: historico minimo para MM200/estrutura/previsao. Cache com menos barras (ex.: 5 do precalc antigo) e IGNORADO e recalculado ao vivo.
+const MIN_HIST_BARS = 200, HIST_BARS_OUT = 300;
 export default async function handler(req, res) {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, OPTIONS");
@@ -22,8 +24,11 @@ export default async function handler(req, res) {
       const rd = await rr.json();
       if (rd.result) {
         const cached = JSON.parse(rd.result);
-        cached._from_cache = true;
-        return res.status(200).json(cached);
+        if (Array.isArray(cached.historico_recente) && cached.historico_recente.length >= MIN_HIST_BARS) {
+          cached._from_cache = true;
+          return res.status(200).json(cached);
+        }
+        // cache antigo com historico curto: recalcula ao vivo (e regrava o cache completo)
       }
     } catch(e) {
       // Cache miss — calcula ao vivo
@@ -36,7 +41,7 @@ export default async function handler(req, res) {
 
   try {
     const r = await fetch(
-      `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=200d`,
+      `https://query1.finance.yahoo.com/v8/finance/chart/${sym}?interval=1d&range=2y`,
       { headers: { "Accept": "application/json", "User-Agent": "Mozilla/5.0" } }
     );
     if (!r.ok) throw new Error(`Yahoo Finance error: ${r.status}`);
@@ -383,7 +388,7 @@ export default async function handler(req, res) {
       suporte_resistencia:{suporte,resistencia,distResist,distSuport}, // rr_natural removido do payload (Fase 1): R/R oficial vem do engine-core no front
       kelly_criterion:{kelly_completo:parseFloat(kelly.toFixed(2)),half_kelly:parseFloat((kelly/2).toFixed(2)),recomendado:parseFloat((kelly/2).toFixed(2)),explicacao:kelly/2<5?"NAO_OPERAR":kelly/2<10?"POSICAO_PEQUENA":kelly/2<15?"POSICAO_MEDIA":"POSICAO_GRANDE"},
       gestao_risco:{stop_sugerido:stopSugerido,alvo_sugerido:alvoSugerido,atr_pct:atr?parseFloat((atr/precoAtual*100).toFixed(2)):null,tamanho_posicao_recomendado:(kelly/2).toFixed(2)+"% do capital"},
-      historico_recente:validData,
+      historico_recente:validData.slice(-HIST_BARS_OUT),
       historico_rsi:rsiHistorico,historico_macd:macdHistorico,
       historico_mm9:mm9Historico,historico_mm21:mm21Historico,historico_mm50:mm50Historico,
       cached_at:new Date().toISOString(),
