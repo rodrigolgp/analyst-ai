@@ -6309,13 +6309,25 @@ function buildFundPriors(fun, hist) {
   });
   return pr;
 }
+// Ledger remoto: reaproveita /api/operacoes (acao GET / SET_RAW, Redis ja existente) - sem funcao serverless nova (limite de 12 no plano Hobby)
+const EVENTS_KEY = (ticker) => "atlas_active_events_v1:" + String(ticker).toUpperCase().replace(/[^A-Z0-9]/g, "");
+async function remoteEventsGet(ticker) {
+  const r = await fetch("/api/operacoes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao: "GET", key: EVENTS_KEY(ticker) }) });
+  if (!r || !r.ok) return [];
+  const d = await r.json(); return Array.isArray(d && d.data) ? d.data : [];
+}
 async function syncActiveEvents(ticker) {
   let local = loadActiveEvents();
-  try { if (typeof fetch === "function") { const r = await fetch("/api/eventos?ticker=" + encodeURIComponent(ticker)); if (r && r.ok) { const d = await r.json(); if (d && Array.isArray(d.events)) local = AtlasCore.mergeEventStores(local, { [ticker.toUpperCase()]: d.events }); } } } catch(e) { /* servidor indisponivel: segue so com o ledger local */ }
+  try { if (typeof fetch === "function") { const ev = await remoteEventsGet(ticker); if (ev.length) local = AtlasCore.mergeEventStores(local, { [ticker.toUpperCase()]: ev }); } } catch(e) { /* servidor indisponivel: segue so com o ledger local */ }
   return local;
 }
 async function pushActiveEvents(store, ticker) {
-  try { if (typeof fetch === "function") await fetch("/api/eventos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticker, events: (store || {})[ticker.toUpperCase()] || [] }) }); } catch(e) { /* best-effort */ }
+  try {
+    if (typeof fetch !== "function") return;
+    const remote = await remoteEventsGet(ticker).catch(() => []); // re-le antes de gravar: merge evita sobrescrever outro dispositivo
+    const merged = AtlasCore.mergeEventStores({ [ticker.toUpperCase()]: remote }, { [ticker.toUpperCase()]: (store || {})[ticker.toUpperCase()] || [] })[ticker.toUpperCase()] || [];
+    await fetch("/api/operacoes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao: "SET_RAW", key: EVENTS_KEY(ticker), data: merged.slice(-100) }) });
+  } catch(e) { /* best-effort */ }
 }
 async function callClaudeWebJson(prompt) {
   const r = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt, web: true }) });
