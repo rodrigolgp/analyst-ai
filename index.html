@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.9.0';
+  const ENGINE_SCHEMA_VERSION = '2.0.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -1392,6 +1392,11 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   const MM_RE = /\b(acima|abaixo)\s+d[aeo]s?\s+(?:a\s+)?(?:mm|m[eé]dias?(?:\s+m[oó]v(?:eis|el))?)\s*((?:\d+\s*(?:,|e|\/|ou)?\s*(?:mm\s*)?)+)/gi;
   function postLLMCheck(text, g) {
     const out = [], t = String(text || '');
+    if (g && g.phase2 && g.phase2.status === 'OK') { const p2 = g.phase2, act = p2.entryAction.action, nS = g.phase2Samples || 0;
+      if (act !== 'BUY_NOW' && /comprar agora|compre agora|entrada imediata|entre agora|buy[_ ]now/i.test(t) && !/(n[aã]o|evite|sem) (?:\w+ ){0,3}(?:comprar agora|compre agora)/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto recomenda entrada imediata mas a acao oficial e ' + act + ' (' + p2.entryAction.uiLabel + ').' });
+      if (calibrationStatus(nS) !== 'CALIBRATED' && /\d+(?:[.,]\d+)?\s*%\s*de\s*(?:chance|probabilidade)|probabilidade\s*(?:de|da)\s*(?:alta|queda|subir|cair)[^.]{0,30}\d+\s*%|P\(\s*(?:ALTA|UP)/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Probabilidade numerica citada sem calibracao (amostra ' + nS + ' < 300): usar apenas confidenceRaw.' });
+      const pm = p2.plan.maxAcceptableEntry, mm = /pre[cç]o m[aá]ximo[^0-9$]{0,30}?\$\s*(\d+(?:[.,]\d+)?)/i.exec(t); if (mm && pm !== null && Math.abs(num(mm[1].replace(',', '.')) - pm) > 0.02) out.push({ severity: 'BLOCK', issue: 'Preco maximo no texto (' + mm[1] + ') diverge do oficial (' + pm + ').' });
+    }
     if (g && g.stopRiskGate === 'FAIL' && /dentro d[oe]s? (?:o )?limites?|dentro do risco|risco (?:aceit[aá]vel|controlado|aprovado)|stop (?:aceit[aá]vel|adequado)|abaixo do limite/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz que o stop esta dentro do limite mas STOP_RISK_GATE=FAIL (downside ' + g.downsidePct + '% > ' + g.maxDownsidePct + '%)' });
     if (g && g.stopRiskGate === 'PASS' && /acima do limite|excede o limite|fora do limite de risco/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz que o stop excede o limite mas STOP_RISK_GATE=PASS' });
     if (g && g.maDistances) { const re = /R\$\s*(\d+(?:[.,]\d+)?)\s+(abaixo|acima)\s+(?:de|da|das|d[ao]s?)?\s*MM\s*(9|21|50|200)\b/gi; let q;
@@ -1532,7 +1537,336 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return { ok: errors.length === 0, status: errors.length ? 'DATA_INTEGRITY_ERROR' : 'OK', errors, swing: sw };
   }
 
-  const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
+  // =====================================================================================================================
+  // FASE 2 - ENTRY ENGINE / PREDICTION ENGINE / CALIBRACAO (funcoes puras; o LLM so explica)
+  // Scores 0-100 semanticamente independentes: assetScore (qualidade do ativo), entryScore (qualidade do preco de entrada),
+  // asymmetryScore (R/R, espaco livre, alvo), predictionScore (direcao -100..+100 por horizonte; confidenceRaw NAO e probabilidade).
+  // Limiares/pesos sao PROVISORIOS ate haver amostra para calibrar (ver Fase 2C).
+  // =====================================================================================================================
+  const PHASE2_VERSION = '2.0.0';
+  const clamp = (x, lo, hi) => Math.min(hi, Math.max(lo, x));
+  const rnd = (x, d) => { if (x === null || x === undefined || !Number.isFinite(x)) return null; const m = Math.pow(10, d === undefined ? 4 : d); return Math.round(x * m) / m; };
+  const meanOf = (a) => a.length ? a.reduce((s, x) => s + x, 0) / a.length : null;
+  const stdOf = (a) => { if (a.length < 2) return null; const m = meanOf(a); return Math.sqrt(a.reduce((s, x) => s + (x - m) * (x - m), 0) / (a.length - 1)); };
+  const smaAt = (arr, n, end) => { if (end - n + 1 < 0) return null; let s = 0; for (let i = end - n + 1; i <= end; i++) s += arr[i]; return s / n; };
+  const emaSeries = (arr, n) => { const k = 2 / (n + 1), out = []; let e = null; arr.forEach((x, i) => { e = i === 0 ? x : x * k + e * (1 - k); out.push(e); }); return out; };
+  function rsiSeries(closes, n) {
+    n = n || 14; const out = new Array(closes.length).fill(null); if (closes.length <= n) return out;
+    let g = 0, l = 0; for (let i = 1; i <= n; i++) { const d = closes[i] - closes[i - 1]; if (d >= 0) g += d; else l -= d; } g /= n; l /= n;
+    out[n] = l === 0 ? 100 : 100 - 100 / (1 + g / l);
+    for (let i = n + 1; i < closes.length; i++) { const d = closes[i] - closes[i - 1]; g = (g * (n - 1) + Math.max(d, 0)) / n; l = (l * (n - 1) + Math.max(-d, 0)) / n; out[i] = l === 0 ? 100 : 100 - 100 / (1 + g / l); }
+    return out;
+  }
+  // ---------- 1. maxEntryForRR: (T - E)/(E - S) >= R  =>  E <= (T + R*S)/(1 + R) ----------
+  function maxEntryForRR(stop, target, minRR) {
+    const S = num(stop), T = num(target), R = num(minRR === undefined ? MIN_RR_GATE : minRR);
+    if (S === null || T === null || R === null || !(S > 0) || !(T > S) || !(R > 0)) return null;
+    return (T + R * S) / (1 + R);
+  }
+  // ---------- FEATURES a partir de barras (mesma funcao no live e no walk-forward: so usa informacao ate a ultima barra) ----------
+  function featuresFromBars(bars, opts) {
+    opts = opts || {}; const b = (bars || []).filter(x => x && num(x.close) > 0);
+    if (b.length < 30) return { insufficient: true, n: b.length };
+    const n = b.length, i = n - 1, C = b.map(x => +x.close), H = b.map(x => num(x.high) > 0 ? +x.high : +x.close), L = b.map(x => num(x.low) > 0 ? +x.low : +x.close), V = b.map(x => num(x.volume));
+    const f = { insufficient: false, n, date: b[i].date || null, close: C[i] };
+    [9, 21, 50, 200].forEach(p => { f['sma' + p] = smaAt(C, p, i); });
+    f.slope21Pct = (n >= 26 && smaAt(C, 21, i - 5)) ? (f.sma21 / smaAt(C, 21, i - 5) - 1) * 100 : null;
+    const rs = rsiSeries(C, 14); f.rsi14 = rs[i]; f.rsiDelta3 = (rs[i] !== null && rs[i - 3] !== null && rs[i - 3] !== undefined) ? rs[i] - rs[i - 3] : null;
+    const e12 = emaSeries(C, 12), e26 = emaSeries(C, 26), ml = e12.map((x, k) => x - e26[k]), sg = emaSeries(ml, 9), hist = ml.map((x, k) => x - sg[k]);
+    f.macd = { macd: ml[i], signal: sg[i], hist: hist[i], histPrev: hist[i - 1], histDelta: hist[i] - hist[i - 1], crossover: (hist[i] > 0 && hist[i - 1] < 0) ? 'CRUZAMENTO_ALTA' : (hist[i] < 0 && hist[i - 1] > 0) ? 'CRUZAMENTO_BAIXA' : 'NENHUM' };
+    const tr = []; for (let k = Math.max(1, n - 14); k < n; k++) tr.push(Math.max(H[k] - L[k], Math.abs(H[k] - C[k - 1]), Math.abs(L[k] - C[k - 1]))); f.atr14 = meanOf(tr); f.atrPct = f.atr14 !== null ? f.atr14 / C[i] * 100 : null;
+    const w20 = C.slice(n - 20), sm = meanOf(w20), sd = stdOf(w20); f.boll = sd ? { mid: sm, upper: sm + 2 * sd, lower: sm - 2 * sd, pctB: (C[i] - (sm - 2 * sd)) / (4 * sd) * 100, bandwidthPct: 4 * sd / sm * 100 } : null;
+    let sv = 0, stpv = 0; for (let k = n - 20; k < n; k++) if (V[k] > 0) { sv += V[k]; stpv += (H[k] + L[k] + C[k]) / 3 * V[k]; } f.vwap20 = sv > 0 ? stpv / sv : null; f.vwapDiffPct = f.vwap20 ? (C[i] / f.vwap20 - 1) * 100 : null;
+    const ret = (k) => (n > k && C[i - k] > 0) ? (C[i] / C[i - k] - 1) * 100 : null; f.ret1d = ret(1); f.ret2d = ret(2); f.ret5d = ret(5); f.ret20d = ret(20);
+    const dr = []; for (let k = 1; k < n; k++) dr.push((C[k] / C[k - 1] - 1) * 100); f.vol20 = stdOf(dr.slice(-20)); f.vol60 = dr.length >= 60 ? stdOf(dr.slice(-60)) : null;
+    f.high20Prior = n >= 21 ? Math.max.apply(null, H.slice(n - 21, n - 1)) : null; f.low20 = Math.min.apply(null, L.slice(n - 20)); f.newLow5 = Math.min.apply(null, L.slice(n - 5)) <= f.low20 * 1.0001;
+    const vprior = V.slice(n - 21, n - 1).filter(x => x > 0); f.rvol = (V[i] > 0 && vprior.length >= 10) ? V[i] / meanOf(vprior) : null; f.avgVolume20 = vprior.length >= 10 ? meanOf(vprior) : null; f.avgTurnoverBRL = f.avgVolume20 ? f.avgVolume20 * C[i] : null;
+    f.volumeUsable = !!(f.rvol !== null && !opts.intraday); // intraday sem RVOL ajustado NAO e confirmacao (Fase 1)
+    const piv = [], K = 3, from = Math.max(K, n - 120); for (let k = from; k < n - K; k++) { let hi = true, lo = true; for (let j = 1; j <= K; j++) { if (!(H[k] > H[k - j] && H[k] >= H[k + j])) hi = false; if (!(L[k] < L[k - j] && L[k] <= L[k + j])) lo = false; } if (hi) piv.push({ idx: k, price: H[k], kind: 'HIGH' }); if (lo) piv.push({ idx: k, price: L[k], kind: 'LOW' }); }
+    f.pivots = piv; f.lastSwingLow = (piv.filter(p => p.kind === 'LOW').pop() || {}).price || null; f.recentHigh60 = Math.max.apply(null, H.slice(Math.max(0, n - 60)));
+    return f;
+  }
+  // ---------- 2. LADDER de suporte/resistencia R1-R3 / S1-S3 (so dados deterministicos; nada vem do LLM) ----------
+  const LEVEL_TOL_PCT = 0.8, LEVEL_MODERATE = 1.5, LEVEL_STRONG = 3;
+  function levelsLadder(feat, price, extra) {
+    const p = num(price); extra = extra || {}; if (!feat || feat.insufficient || p === null) return { R1: null, R2: null, R3: null, S1: null, S2: null, S3: null, resistances: [], supports: [] };
+    const c = [], add = (pr, kind, w, recent) => { if (num(pr) !== null && pr > 0) c.push({ price: +pr, kind, w, recent: !!recent }); };
+    (feat.pivots || []).forEach(pv => add(pv.price, 'LOCAL_SWING', 1, feat.n - 1 - pv.idx <= 40));
+    add(feat.sma9, 'MM9', 0.5); add(feat.sma21, 'MM21', 1); add(feat.sma50, 'MM50', 1.5); add(feat.sma200, 'MM200', 2);
+    if (feat.boll) { add(feat.boll.upper, 'BOLLINGER_UPPER', 0.8); add(feat.boll.lower, 'BOLLINGER_LOWER', 0.8); }
+    add(feat.vwap20, 'VWAP20', 0.7); if (extra.sr) { add(extra.sr.resistencia, 'BACKEND_SR', 1.5); add(extra.sr.suporte, 'BACKEND_SR', 1.5); }
+    c.sort((a, b) => a.price - b.price); const cl = [];
+    c.forEach(x => { const last = cl[cl.length - 1]; if (last && (x.price / last.price - 1) * 100 <= LEVEL_TOL_PCT) { last.items.push(x); } else cl.push({ items: [x] }); });
+    const lv = cl.map(g => { const w = g.items.reduce((s, x) => s + x.w, 0), px = g.items.reduce((s, x) => s + x.price * x.w, 0) / w, bonus = g.items.some(x => x.recent) ? 0.5 : 0, st = w + bonus, top = g.items.slice().sort((a, b) => b.w - a.w)[0].kind;
+      return { price: rnd(px, 4), source: top, sources: g.items.map(x => x.kind).filter((k, i, a) => a.indexOf(k) === i), strength: rnd(st, 2), strengthLabel: st >= LEVEL_STRONG ? 'STRONG' : st >= LEVEL_MODERATE ? 'MODERATE' : 'WEAK', distancePct: rnd((px / p - 1) * 100, 2) }; });
+    const R = lv.filter(x => x.price > p * 1.001).sort((a, b) => a.price - b.price), S = lv.filter(x => x.price < p * 0.999).sort((a, b) => b.price - a.price);
+    return { R1: R[0] || null, R2: R[1] || null, R3: R[2] || null, S1: S[0] || null, S2: S[1] || null, S3: S[2] || null, resistances: R, supports: S };
+  }
+  // ---------- 3. FREE UPSIDE: espaco ate a primeira resistencia RELEVANTE (>= MODERATE), distinto do upside do alvo ----------
+  function freeUpside(ladder, price) {
+    const r = ((ladder && ladder.resistances) || []).find(x => x.strength >= LEVEL_MODERATE);
+    return r ? { freeUpsidePct: r.distancePct, level: r, status: 'OK' } : { freeUpsidePct: null, level: null, status: 'NO_RELEVANT_RESISTANCE' };
+  }
+  // ---------- 4. QUALIDADE DO ALVO ----------
+  function targetQuality(target, price, ladder, feat) {
+    const T = num(target), p = num(price); if (T === null || p === null || !(T > p) || !feat || feat.insufficient) return { quality: 'LOW', evidence: [], obstacles: [], reason: 'sem alvo valido' };
+    const ev = [], near = (a, tolPct) => Math.abs(T / a - 1) * 100 <= tolPct;
+    ((ladder && ladder.resistances) || []).forEach(r => { if (r.strength >= LEVEL_MODERATE && T <= r.price * 1.003 && T >= r.price * 0.97) ev.push({ type: 'RESISTANCE', ref: r.price, source: r.source }); });
+    if (feat.atr14) { const k = (T - p) / feat.atr14; if (k >= 2 && k <= 3.5) ev.push({ type: 'ATR', ref: rnd(k, 2) + 'xATR' }); }
+    (feat.pivots || []).filter(x => x.kind === 'HIGH' && near(x.price, 1.5)).slice(-1).forEach(x => ev.push({ type: 'PREVIOUS_HIGH', ref: x.price }));
+    if (feat.lastSwingLow && feat.recentHigh60 > feat.lastSwingLow) { const leg = feat.recentHigh60 - feat.lastSwingLow; [1.272, 1.618].forEach(m => { const fx = feat.lastSwingLow + leg * m; if (near(fx, 1.5)) ev.push({ type: 'FIB_EXTENSION', ref: rnd(fx, 4) + ' (' + m + ')' }); }); }
+    const mas = [feat.sma9, feat.sma21, feat.sma50, feat.sma200].filter(x => x && near(x, 1)); if (mas.length >= 2) ev.push({ type: 'MA_CLUSTER', ref: mas.length + ' medias' });
+    const obstacles = ((ladder && ladder.resistances) || []).filter(r => r.strength >= LEVEL_MODERATE && r.price > p && r.price < T * 0.99).map(r => ({ price: r.price, source: r.source, strength: r.strengthLabel }));
+    const types = ev.map(e => e.type).filter((t, i, a) => a.indexOf(t) === i).length; let q = types >= 3 ? 'HIGH' : types === 2 ? 'MEDIUM' : 'LOW';
+    if (obstacles.length) q = q === 'HIGH' ? 'MEDIUM' : 'LOW'; // resistencia relevante ENTRE preco e alvo rebaixa a qualidade
+    return { quality: q, evidence: ev, obstacles, reason: types + ' tipo(s) de evidencia' + (obstacles.length ? '; ' + obstacles.length + ' obstaculo(s) antes do alvo' : '') };
+  }
+
+  // ---------- 6. CONTEXTO DE ENTRADA (setup): nunca so RSI ----------
+  const SETUPS = ['BREAKOUT_CONFIRMED', 'BREAKOUT_PENDING', 'PULLBACK_HEALTHY', 'PULLBACK_DETERIORATING', 'EARLY_RECOVERY', 'FALLING_KNIFE', 'EXTENDED', 'RANGE', 'NO_SETUP'];
+  function classifySetup(feat, ladder, trend) {
+    if (!feat || feat.insufficient || !trend || trend.trendRegime === 'UNKNOWN') return { setup: 'NO_SETUP', reasons: ['dados insuficientes'] };
+    const p = feat.close, atr = feat.atr14 || p * 0.02, m = feat.macd, rsi = feat.rsi14, R = [], bear = trend.trendMedium === 'BEARISH' || trend.trendLong === 'BEARISH', bull = trend.trendMedium === 'BULLISH' && trend.trendLong === 'BULLISH';
+    const deteriorating = m && m.hist < 0 && m.histDelta < 0, stabilizing = feat.sma9 && feat.sma21 && p > feat.sma9 && p > feat.sma21;
+    if (bear && feat.newLow5 && deteriorating && !stabilizing) return { setup: 'FALLING_KNIFE', reasons: ['tendencia medio/longo bearish', 'nova minima de 20 pregoes nos ultimos 5', 'MACD histograma negativo e caindo', 'sem estabilizacao (abaixo da MM9/MM21)'] };
+    if (feat.sma21 && (p - feat.sma21) / atr > 2.5) R.push('preco ' + rnd((p - feat.sma21) / atr, 1) + ' ATR acima da MM21'); if (rsi > 75 && feat.boll && feat.boll.pctB > 100) R.push('RSI>75 e %B>100');
+    if (R.length) return { setup: 'EXTENDED', reasons: R };
+    if (feat.high20Prior && p > feat.high20Prior * 1.001 && !bear) { const conf = feat.volumeUsable && feat.rvol >= 1.2; return conf ? { setup: 'BREAKOUT_CONFIRMED', reasons: ['fechamento acima da maxima de 20 pregoes', 'RVOL ' + rnd(feat.rvol, 2) + 'x normalizado'] } : { setup: 'BREAKOUT_PENDING', reasons: ['acima da maxima de 20 pregoes SEM confirmacao de volume normalizado'] }; }
+    const r1 = ladder && ladder.resistances.find(x => x.strength >= LEVEL_MODERATE); if (r1 && !bear && r1.distancePct <= 1.5 && trend.trendShort !== 'BEARISH' && trend.trendShort !== 'BEARISH_PULLBACK') return { setup: 'BREAKOUT_PENDING', reasons: ['a ' + rnd(r1.distancePct, 2) + '% da resistencia ' + r1.price + ' (' + r1.strengthLabel + ') com estrutura nao bearish'] };
+    if (bull || trend.trendRegime === 'PULLBACK_IN_UPTREND' || (trend.trendMedium === 'BULLISH' && p > (feat.sma200 || 0))) {
+      const s1 = ladder && ladder.S1, nearSup = (s1 && (p - s1.price) / atr <= 1.5) || (feat.sma21 && Math.abs(p - feat.sma21) / atr <= 1.2) || (feat.sma50 && Math.abs(p - feat.sma50) / atr <= 1.2), off = feat.high20Prior && p < feat.high20Prior - atr;
+      if (off && nearSup && m && m.histDelta > 0 && rsi >= 35 && rsi <= 58 && (!feat.lastSwingLow || p > feat.lastSwingLow)) return { setup: 'PULLBACK_HEALTHY', reasons: ['estrutura bullish', 'correcao ate suporte/MM', 'momentum desacelera a queda (histograma subindo)', 'estrutura nao invalidada'] };
+      if (off && m && m.hist < 0 && m.histDelta < 0 && (p < feat.sma21 || (feat.sma50 && p < feat.sma50))) return { setup: 'PULLBACK_DETERIORATING', reasons: ['correcao com momentum ainda piorando', 'abaixo da MM21/MM50'] };
+    }
+    if ((trend.trendRegime === 'RECOVERY_IN_DOWNTREND' || trend.trendRegime === 'EARLY_RECOVERY') && stabilizing && m && (m.hist > 0 || m.histDelta > 0)) return { setup: 'EARLY_RECOVERY', reasons: ['acima da MM9 e MM21 dentro de tendencia medio/longo bearish', 'momentum melhorando', 'reversao AINDA nao confirmada (abaixo da MM50/MM200)'] };
+    const bw = feat.boll ? feat.boll.bandwidthPct : null, s1b = ladder && ladder.S1, r1b = ladder && ladder.R1;
+    if (bw !== null && bw < 12 && s1b && r1b && Math.abs(feat.slope21Pct || 0) < 1) return { setup: 'RANGE', reasons: ['bandas comprimidas e MM21 plana entre ' + s1b.price + ' e ' + r1b.price] };
+    return { setup: 'NO_SETUP', reasons: ['nenhum padrao de entrada reconhecido'] };
+  }
+  // ---------- 7. ASSET SCORE (o ativo e interessante neste contexto?) - NAO diz "comprar agora" ----------
+  const REGIME_SCORE = { UPTREND: 90, PULLBACK_IN_UPTREND: 75, EARLY_RECOVERY: 55, RECOVERY_IN_DOWNTREND: 45, MIXED: 45, CORRECTION: 30, DOWNTREND: 12, UNKNOWN: null };
+  function trendComponent(feat) {
+    const p = feat.close, s = (ma) => ma === null || ma === undefined ? null : priceVsMA(p, ma) === 'ABOVE' ? 1 : priceVsMA(p, ma) === 'BELOW' ? -1 : 0, parts = [[s(feat.sma9), 5], [s(feat.sma21), 10], [s(feat.sma50), 20], [s(feat.sma200), 25], [feat.slope21Pct === null ? null : clamp(feat.slope21Pct / 2, -1, 1), 15]].filter(x => x[0] !== null), W = parts.reduce((a, x) => a + x[1], 0);
+    return W ? 50 + 50 * parts.reduce((a, x) => a + x[0] * x[1], 0) / W : null;
+  }
+  function momentumComponent(feat) {
+    const parts = []; if (feat.rsi14 !== null && feat.rsi14 !== undefined) parts.push(feat.rsi14 > 75 ? 0.2 : clamp((feat.rsi14 - 50) / 25, -1, 1)); if (feat.macd) parts.push(((feat.macd.hist > 0 ? 0.5 : -0.5) + (feat.macd.histDelta > 0 ? 0.5 : -0.5)));
+    return parts.length ? 50 + 50 * meanOf(parts) : null;
+  }
+  const ASSET_WEIGHTS = { trend: 25, momentum: 15, fundamentals: 20, macroSector: 10, events: 15, liquidity: 5, regime: 10 };
+  function assetScore(feat, trend, ctx) {
+    ctx = ctx || {}; const comp = {}, fs = ctx.fundamentalAllowed && num(ctx.fundamentalScore) !== null ? ctx.fundamentalScore : null;
+    comp.trend = feat && !feat.insufficient ? trendComponent(feat) : null; comp.momentum = feat && !feat.insufficient ? momentumComponent(feat) : null; comp.fundamentals = fs;
+    comp.macroSector = num(ctx.macroBias) !== null ? 50 + 0.5 * clamp(ctx.macroBias, -100, 100) : null; comp.events = num(ctx.eventBias) !== null ? 50 + 0.5 * clamp(ctx.eventBias, -100, 100) : null;
+    const liq = feat && feat.avgTurnoverBRL !== null && feat.avgTurnoverBRL !== undefined ? feat.avgTurnoverBRL : num(ctx.avgTurnoverBRL); comp.liquidity = liq === null ? null : liq >= 20e6 ? 100 : liq >= 5e6 ? 70 + 30 * (liq - 5e6) / 15e6 : liq >= 1e6 ? 20 + 50 * (liq - 1e6) / 4e6 : 10;
+    comp.regime = trend && REGIME_SCORE[trend.trendRegime] !== undefined ? REGIME_SCORE[trend.trendRegime] : null;
+    let sw = 0, tw = 0; const used = [], excluded = []; Object.keys(ASSET_WEIGHTS).forEach(k => { if (comp[k] === null || comp[k] === undefined) { excluded.push(k); return; } sw += ASSET_WEIGHTS[k]; tw += ASSET_WEIGHTS[k] * comp[k]; used.push({ component: k, score: rnd(comp[k], 1), weight: ASSET_WEIGHTS[k] }); });
+    const coverage = sw / 100; if (coverage < 0.5) return { score: null, status: 'INSUFFICIENT_DATA', coverage: rnd(coverage, 2), components: used, excluded };
+    let score = tw / sw; const notes = []; if (ctx.criticalNegativeEvent) { score = Math.min(score, 55); notes.push('evento CRITICO negativo ativo limita o asset score a 55'); }
+    return { score: Math.round(clamp(score, 0, 100)), status: 'OK', coverage: rnd(coverage, 2), components: used, excluded, notes };
+  }
+  // ---------- 8. ENTRY QUALITY (o PRECO atual oferece boa entrada?) - somente campos deterministicos ----------
+  const CLASS_ORDER = ['POOR', 'WAIT', 'ACCEPTABLE', 'GOOD', 'EXCELLENT'];
+  const SETUP_ADJ = { BREAKOUT_CONFIRMED: 8, PULLBACK_HEALTHY: 10, EARLY_RECOVERY: 0, BREAKOUT_PENDING: -3, RANGE: -2, NO_SETUP: -5, EXTENDED: -15, PULLBACK_DETERIORATING: -15, FALLING_KNIFE: -25 };
+  function evaluateEntryQuality(geometry, feat, ctx) {
+    ctx = ctx || {}; const g = geometry || {}, comps = [], reasons = [], penalties = [], confirmations = [], p = num(g.currentPrice) !== null ? g.currentPrice : (feat && feat.close);
+    if (!feat || feat.insufficient || p === null || p === undefined) return { score: null, classification: 'POOR', reasons: ['dados insuficientes'], penalties: ['INSUFFICIENT_DATA'], confirmations: [], components: [] };
+    const atr = feat.atr14 || p * 0.02, add = (id, w, sc, why, ok) => { if (sc === null || sc === undefined) return; comps.push({ id, weight: w, score: Math.round(clamp(sc, 0, 100)) }); if (why) (ok === false ? penalties : ok === true ? confirmations : reasons).push(why); };
+    const rr = num(g.rewardRisk30d); add('RR', 25, rr === null ? 0 : rr < 1 ? rr * 30 : rr < 1.5 ? 30 + (rr - 1) * 60 : rr < 2 ? 60 + (rr - 1.5) * 40 : rr < 3 ? 80 + (rr - 2) * 20 : 100, 'R/R30 ' + (rr === null ? 'n/d' : rnd(rr, 2)), rr !== null && rr >= MIN_RR_GATE);
+    const s1 = ctx.ladder && ctx.ladder.S1; if (s1) { const d = (p - s1.price) / atr; add('SUPPORT', 15, d <= 1 ? 100 : d <= 2 ? 70 : d <= 3 ? 40 : 15, 'S1 ' + s1.price + ' a ' + rnd(d, 1) + ' ATR', d <= 1.5); }
+    const fu = ctx.free && ctx.free.freeUpsidePct; if (ctx.free && ctx.free.status === 'OK') { const room = fu / (feat.atrPct || 2); add('FREE_UPSIDE', 15, room < 1 ? 10 : room < 2 ? 40 : room < 4 ? 75 : 100, 'espaco livre ' + rnd(fu, 2) + '% (' + rnd(room, 1) + ' ATR) ate ' + ctx.free.level.price, room >= 2); } else if (ctx.free) add('FREE_UPSIDE', 15, 80, 'sem resistencia relevante acima');
+    if (feat.sma21) { const ext = (p - feat.sma21) / atr; add('EXTENSION_MM21', 8, ext < 0 ? 55 : ext <= 0.5 ? 100 : ext <= 1 ? 75 : ext <= 2 ? 40 : 10, 'preco ' + rnd(ext, 1) + ' ATR vs MM21', ext <= 1.5); }
+    if (feat.vwapDiffPct !== null && feat.vwapDiffPct !== undefined) add('VWAP', 4, Math.abs(feat.vwapDiffPct) <= 1 ? 75 : feat.vwapDiffPct > 4 ? 40 : feat.vwapDiffPct > 0 ? 70 : 45, 'VWAP20 ' + rnd(feat.vwapDiffPct, 2) + '%', null);
+    if (feat.rsi14 !== null) add('RSI', 6, feat.rsi14 > 70 ? 20 : feat.rsi14 >= 40 && feat.rsi14 <= 60 ? 80 : feat.rsi14 >= 30 ? 65 : 40, 'RSI ' + rnd(feat.rsi14, 1), feat.rsi14 <= 70);
+    if (feat.boll) add('BOLLINGER', 4, feat.boll.pctB > 100 ? 15 : feat.boll.pctB < 0 ? 35 : feat.boll.pctB <= 60 ? 80 : 55, '%B ' + rnd(feat.boll.pctB, 1), feat.boll.pctB <= 100);
+    const REG = ctx.trend ? REGIME_SCORE[ctx.trend.trendRegime] : null; add('REGIME', 10, REG, 'regime ' + (ctx.trend && ctx.trend.trendRegime), REG !== null && REG >= 55);
+    if (feat.macd) { const m = feat.macd; add('MACD', 8, m.hist > 0 && m.histDelta > 0 ? 90 : m.hist > 0 ? 70 : m.histDelta > 0 ? 50 : 15, 'MACD hist ' + rnd(m.hist, 4) + (m.histDelta > 0 ? ' subindo' : ' caindo'), m.hist > 0 || m.histDelta > 0); }
+    if (feat.volumeUsable) add('VOLUME', 5, feat.rvol >= 1.2 ? 90 : feat.rvol >= 0.8 ? 60 : feat.rvol >= 0.5 ? 40 : 25, 'RVOL ' + rnd(feat.rvol, 2) + 'x normalizado', feat.rvol >= 1.2); else reasons.push('volume nao normalizado: fora do score (nao e confirmacao nem veto)');
+    const W = comps.reduce((a, x) => a + x.weight, 0); let score = comps.reduce((a, x) => a + x.weight * x.score, 0) / W; const adj = ctx.setup ? SETUP_ADJ[ctx.setup.setup] || 0 : 0; if (adj) { score += adj; (adj < 0 ? penalties : confirmations).push('setup ' + ctx.setup.setup + ' (' + (adj > 0 ? '+' : '') + adj + ')'); }
+    score = Math.round(clamp(score, 0, 100)); let cls = score >= 80 ? 'EXCELLENT' : score >= 65 ? 'GOOD' : score >= 50 ? 'ACCEPTABLE' : score >= 35 ? 'WAIT' : 'POOR';
+    const rrFail = !(rr !== null && rr >= MIN_RR_GATE), stopFail = g.stopRiskGate === 'FAIL'; if ((rrFail || stopFail) && CLASS_ORDER.indexOf(cls) > CLASS_ORDER.indexOf('WAIT')) { cls = 'WAIT'; penalties.push('classificacao limitada a WAIT: ' + [rrFail ? 'RR_GATE=FAIL' : null, stopFail ? 'STOP_RISK_GATE=FAIL' : null].filter(Boolean).join(' e ')); }
+    return { score, classification: cls, reasons, penalties, confirmations, components: comps, setup: ctx.setup ? ctx.setup.setup : null };
+  }
+  // ---------- 9. ASSIMETRIA ----------
+  function asymmetryScore(geometry, free, tq, maxEntry) {
+    const g = geometry || {}, comps = [], add = (id, w, sc) => { if (sc !== null && sc !== undefined) comps.push({ id, weight: w, score: Math.round(clamp(sc, 0, 100)) }); };
+    const rr30 = num(g.rewardRisk30d), rr15 = num(g.rewardRisk15d), mapRR = (r) => r === null ? 0 : r < 1 ? r * 30 : r < 1.5 ? 30 + (r - 1) * 60 : r < 2 ? 60 + (r - 1.5) * 40 : r < 3 ? 80 + (r - 2) * 20 : 100;
+    add('RR30', 35, mapRR(rr30)); add('RR15', 15, mapRR(rr15)); const dn = num(g.downsidePct) === null ? null : Math.abs(g.downsidePct);
+    if (free && free.status === 'OK' && dn) add('FREE_UPSIDE_VS_RISK', 15, clamp(free.freeUpsidePct / dn, 0, 2) * 50); else if (free && free.status !== 'OK') add('FREE_UPSIDE_VS_RISK', 15, 80);
+    add('TARGET_QUALITY', 10, tq ? { HIGH: 100, MEDIUM: 65, LOW: 30 }[tq.quality] : null);
+    if (dn !== null) add('STOP_DISTANCE', 15, dn <= 4 ? 100 : dn <= MAX_DOWNSIDE_PCT ? 100 - (dn - 4) * 7.5 : Math.max(0, 70 - (dn - MAX_DOWNSIDE_PCT) * 6));
+    const p = num(g.currentPrice); if (maxEntry !== null && maxEntry !== undefined && p !== null) add('ENTRY_VS_MAX', 10, p <= maxEntry ? 60 + clamp((maxEntry / p - 1) * 100 * 8, 0, 40) : Math.max(0, 40 - (p / maxEntry - 1) * 100 * 8));
+    const W = comps.reduce((a, x) => a + x.weight, 0); return W ? { score: Math.round(comps.reduce((a, x) => a + x.weight * x.score, 0) / W), components: comps } : { score: null, components: [] };
+  }
+  // ---------- 3b. ZONA IDEAL DE ENTRADA e PRECO MAXIMO (derivados; sem LLM) ----------
+  function entryPlan(geometry, feat, ladder, setup) {
+    const g = geometry || {}, p = num(g.currentPrice), stop = num(g.stopPrice), atr = feat && feat.atr14, maxEntry = maxEntryForRR(stop, g.target30d, MIN_RR_GATE);
+    const out = { idealEntryLow: null, idealEntryHigh: null, maxAcceptableEntry: maxEntry === null ? null : Math.floor(maxEntry * 100) / 100, minRR: MIN_RR_GATE, zoneStatus: 'UNAVAILABLE', tooExpensive: false, flags: [], trigger: null, invalidation: null };
+    if (p === null || stop === null || !atr) return out;
+    out.tooExpensive = maxEntry !== null && p > maxEntry; if (out.tooExpensive) out.flags.push('ENTRY_TOO_EXPENSIVE');
+    const s1 = ladder && ladder.S1, anchor = s1 ? s1.price : p - atr, low = Math.max(anchor, stop + 0.25 * atr), cap = maxEntry === null ? p : Math.min(maxEntry, p), high = Math.min(cap, low + 0.75 * atr);
+    if (maxEntry !== null && high > low) { out.idealEntryLow = Math.ceil(low * 100) / 100; out.idealEntryHigh = Math.floor(high * 100) / 100; if (out.idealEntryHigh <= out.idealEntryLow) { out.idealEntryLow = null; out.idealEntryHigh = null; } }
+    if (out.idealEntryLow === null) { out.zoneStatus = maxEntry === null ? 'NO_TARGET' : 'NO_FEASIBLE_ZONE'; if (maxEntry !== null) out.flags.push('NO_FEASIBLE_ZONE'); }
+    else { out.zoneStatus = p >= out.idealEntryLow && p <= out.idealEntryHigh ? 'IN_ZONE' : p > out.idealEntryHigh ? 'ABOVE_ZONE' : 'BELOW_ZONE'; if (out.zoneStatus === 'IN_ZONE' && setup && (setup.setup === 'EXTENDED' || setup.setup === 'FALLING_KNIFE')) { out.zoneStatus = 'IN_ZONE_BUT_' + setup.setup; out.flags.push('ZONE_NOT_CONFIRMED_BY_SETUP'); } }
+    const r1 = ladder && ladder.resistances.find(x => x.strength >= LEVEL_MODERATE);
+    if (setup && (setup.setup === 'BREAKOUT_PENDING') && r1) out.trigger = { type: 'CLOSE_ABOVE', level: r1.price, requires: ['RVOL normalizado >= 1.2x', 'R/R recalculado >= ' + MIN_RR_GATE] };
+    else if (out.idealEntryLow !== null) out.trigger = { type: 'PRICE_IN_ZONE', low: out.idealEntryLow, high: out.idealEntryHigh, requires: ['MACD histograma subindo', 'fechamento acima da MM9', 'R/R recalculado >= ' + MIN_RR_GATE] };
+    out.invalidation = { type: 'CLOSE_BELOW', level: stop, note: 'stop estrutural' }; return out;
+  }
+
+  // ---------- 7b. ENTRY ACTION (regras objetivas; hard gates nunca sao contornados) ----------
+  const ACTION_LABEL = { BUY_NOW: 'COMPRAR AGORA', BUY_PARTIAL: 'COMPRA PARCIAL', WAIT_PULLBACK: 'AGUARDAR PULLBACK', WAIT_BREAKOUT: 'AGUARDAR ROMPIMENTO', WATCH: 'MONITORAR', AVOID: 'EVITAR', EXIT: 'SAIR' };
+  const ENTRY_THRESHOLDS = { buyNowEntry: 70, buyNowAsset: 60, buyNowAsym: 60, buyNowPred15: 20, partialAsset: 65, partialEntry: 50, partialAsym: 50, partialPred15: 10, minAssetToWait: 50, avoidAsset: 35 };
+  function entryAction(o) {
+    o = o || {}; const T = ENTRY_THRESHOLDS, blockers = [], reasons = [], g = o.gates || {}, asset = o.asset && o.asset.score, entry = o.entry && o.entry.score, asym = o.asym && o.asym.score, pred15 = o.pred15 === undefined || o.pred15 === null ? null : o.pred15, plan = o.plan || {}, setup = o.setup && o.setup.setup;
+    if (g.rrFail) blockers.push('RR_GATE=FAIL'); if (g.stopFail) blockers.push('STOP_RISK_GATE=FAIL'); if (!o.integrityOk) blockers.push('INTEGRITY_FAIL'); if (plan.tooExpensive) blockers.push('ENTRY_TOO_EXPENSIVE'); if (o.criticalNegativeEvent) blockers.push('EVENTO_CRITICO_NEGATIVO_ATIVO');
+    const res = (action, why, up) => ({ action, uiLabel: ACTION_LABEL[action], blockers, reasons: why || reasons, upgradeRequires: up || [] });
+    if (o.hasPosition && o.invalidationHit) return res('EXIT', ['invalidacao atingida (fechamento abaixo do stop estrutural)']);
+    if (!o.integrityOk) return res('WATCH', ['integridade dos dados falhou: sem recomendacao de entrada']);
+    if (asset === null || asset === undefined || entry === null || entry === undefined) return res('WATCH', ['asset/entry score indisponivel (dados insuficientes)']);
+    if (setup === 'FALLING_KNIFE') return asset >= 65 ? res('WATCH', ['FALLING_KNIFE em ativo de boa qualidade: aguardar estabilizacao'], ['estabilizacao: fechamento acima da MM9/MM21 e histograma MACD subindo']) : res('AVOID', ['FALLING_KNIFE com asset score ' + asset + ' < 65']);
+    if (asset < T.avoidAsset || (o.trend && o.trend.trendRegime === 'DOWNTREND' && setup === 'NO_SETUP')) return res('AVOID', ['asset score ' + asset + (o.trend && o.trend.trendRegime === 'DOWNTREND' ? ' e DOWNTREND sem setup' : ' < ' + T.avoidAsset)]);
+    const hasZone = plan.idealEntryLow !== null && plan.idealEntryLow !== undefined, hard = blockers.length > 0;
+    if (!hard) {
+      const buyNowSetup = setup === 'BREAKOUT_CONFIRMED' || setup === 'PULLBACK_HEALTHY', p15ok = pred15 !== null && pred15 >= T.buyNowPred15;
+      if (entry >= T.buyNowEntry && asset >= T.buyNowAsset && asym >= T.buyNowAsym && p15ok && buyNowSetup) return res('BUY_NOW', ['entry ' + entry + ', asset ' + asset + ', assimetria ' + asym + ', previsao 15D ' + pred15 + ', setup ' + setup]);
+      const p15part = pred15 !== null && pred15 >= T.partialPred15;
+      if (asset >= T.partialAsset && entry >= T.partialEntry && asym >= T.partialAsym && p15part) return res('BUY_PARTIAL', ['ativo forte e entrada aceitavel, mas falta confirmacao: ' + [!buyNowSetup ? 'setup ' + setup + ' nao confirmado' : null, entry < T.buyNowEntry ? 'entry ' + entry + ' < ' + T.buyNowEntry : null, !p15ok ? 'previsao 15D ' + pred15 + ' < ' + T.buyNowPred15 : null].filter(Boolean).join('; ')], ['confirmacao do setup / entry score >= ' + T.buyNowEntry]);
+    }
+    if (setup === 'BREAKOUT_PENDING' && asset >= T.minAssetToWait) return res('WAIT_BREAKOUT', ['rompimento ainda nao confirmado' + (hard ? ' | ' + blockers.join(', ') : '')], ['fechamento acima de ' + (plan.trigger && plan.trigger.level) + ' com RVOL normalizado >= 1.2x']);
+    if (asset >= T.minAssetToWait && hasZone && (hard || setup === 'EXTENDED' || plan.zoneStatus === 'ABOVE_ZONE' || entry < T.partialEntry)) return res('WAIT_PULLBACK', ['ativo interessante, entrada ruim neste preco' + (hard ? ' | ' + blockers.join(', ') : ''), 'zona ideal ' + plan.idealEntryLow + ' - ' + plan.idealEntryHigh + ', preco maximo ' + plan.maxAcceptableEntry], ['preco na zona ideal com R/R >= ' + MIN_RR_GATE]);
+    return res('WATCH', ['sem condicao objetiva de entrada' + (hard ? ' | ' + blockers.join(', ') : '') + (!hasZone ? ' | sem zona viavel' : '')], ['assimetria e entry score melhores']);
+  }
+  // ---------- PREDICTION ENGINE (direcao por horizonte; NAO e probabilidade) ----------
+  const FAMILIES = ['TREND', 'MOMENTUM', 'VOLATILITY', 'FLOW', 'STRUCTURE', 'EVENT', 'FUNDAMENTAL', 'MACRO', 'RELATIVE_STRENGTH'];
+  const HORIZON_WEIGHTS = { 5: { TREND: .10, MOMENTUM: .25, VOLATILITY: .05, FLOW: .15, STRUCTURE: .20, EVENT: .15, FUNDAMENTAL: 0, MACRO: 0, RELATIVE_STRENGTH: .10 }, 15: { TREND: .20, MOMENTUM: .15, VOLATILITY: .05, FLOW: .10, STRUCTURE: .15, EVENT: .10, FUNDAMENTAL: .10, MACRO: .05, RELATIVE_STRENGTH: .10 }, 30: { TREND: .25, MOMENTUM: .08, VOLATILITY: .04, FLOW: .05, STRUCTURE: .10, EVENT: .08, FUNDAMENTAL: .20, MACRO: .10, RELATIVE_STRENGTH: .10 } };
+  const DIR_THRESHOLD = { 5: 12, 15: 15, 30: 18 };
+  function predictionFamilies(feat, trend, ctx, geometry, ladder, free) {
+    ctx = ctx || {}; const F = {}, avg = (a) => { a = a.filter(x => x !== null && x !== undefined && Number.isFinite(x)); return a.length ? meanOf(a) : null; }, sc = (v) => v === null ? null : clamp(v * 100, -100, 100);
+    if (!feat || feat.insufficient) return F; const tc = trendComponent(feat), reg = trend && REGIME_SCORE[trend.trendRegime] !== undefined && REGIME_SCORE[trend.trendRegime] !== null ? REGIME_SCORE[trend.trendRegime] : null;
+    F.TREND = tc === null ? null : (reg === null ? (tc - 50) * 2 : 0.7 * (tc - 50) * 2 + 0.3 * (reg - 50) * 2);
+    F.MOMENTUM = sc(avg([feat.rsi14 === null ? null : (feat.rsi14 > 75 ? 0 : clamp((feat.rsi14 - 50) / 25, -1, 1)), feat.rsiDelta3 === null ? null : clamp(feat.rsiDelta3 / 10, -1, 1), feat.macd ? (feat.macd.hist > 0 ? 0.5 : -0.5) : null, feat.macd ? (feat.macd.histDelta > 0 ? 0.5 : -0.5) : null, feat.ret5d === null || !feat.atrPct ? null : clamp(feat.ret5d / (feat.atrPct * 2), -1, 1)]));
+    F.VOLATILITY = feat.boll ? clamp((feat.boll.pctB - 50) / 60, -1, 1) * 100 : null;
+    F.FLOW = sc(avg([feat.vwapDiffPct === null || feat.vwapDiffPct === undefined ? null : clamp(feat.vwapDiffPct / 2, -1, 1), feat.volumeUsable && feat.ret1d !== null ? Math.sign(feat.ret1d) * clamp(feat.rvol - 1, -0.5, 1) : null]));
+    const rr = geometry ? num(geometry.rewardRisk30d) : null, s1 = ladder && ladder.S1;
+    F.STRUCTURE = sc(avg([free && free.status === 'OK' && feat.atrPct ? clamp((free.freeUpsidePct / feat.atrPct - 2) / 2, -1, 1) : (free && free.status !== 'OK' ? 0.3 : null), s1 && feat.atr14 ? ((feat.close - s1.price) / feat.atr14 <= 1 ? 0.5 : (feat.close - s1.price) / feat.atr14 > 3 ? -0.3 : 0.1) : null, rr === null ? null : clamp((rr - 1.5) / 1.5, -1, 1)]));
+    F.EVENT = num(ctx.eventBias) !== null ? clamp(ctx.eventBias, -100, 100) : null; F.MACRO = num(ctx.macroBias) !== null ? clamp(ctx.macroBias, -100, 100) : null;
+    F.FUNDAMENTAL = ctx.fundamentalAllowed && num(ctx.fundamentalScore) !== null ? (ctx.fundamentalScore - 50) * 2 : null;
+    F.RELATIVE_STRENGTH = (feat.ret20d !== null && num(ctx.ibovRet20d) !== null) ? clamp((feat.ret20d - ctx.ibovRet20d) / 10, -1, 1) * 100 : null;
+    return F;
+  }
+  function predictHorizon(h, fam, feat, price, extra) {
+    extra = extra || {}; const W = HORIZON_WEIGHTS[h], used = [], pos = [], neg = [], thr = DIR_THRESHOLD[h]; let sw = 0, tw = 0;
+    FAMILIES.forEach(k => { const s = fam[k]; if (s === null || s === undefined || !W[k]) return; sw += W[k]; tw += W[k] * s; used.push({ family: k, score: rnd(s, 1), weight: W[k], contribution: rnd(W[k] * s, 2) }); });
+    const coverage = sw; if (!used.length || coverage < 0.4) return { horizon: h, direction: 'NEUTRAL', score: null, status: 'INSUFFICIENT_DATA', confidenceRaw: null, confidenceLabel: 'UNCALIBRATED_RAW', coverage: rnd(coverage, 2) };
+    const score = clamp(tw / sw, -100, 100), dirSign = Math.sign(score), agree = used.filter(u => Math.sign(u.score) === dirSign && dirSign !== 0).reduce((a, u) => a + u.weight, 0) / sw, volPen = feat && feat.atrPct ? clamp((feat.atrPct - 4) / 10, 0, 0.3) : 0;
+    let confidence = Math.round(100 * clamp(0.5 * agree + 0.5 * clamp(coverage, 0, 1), 0, 1) * (1 - volPen)); const confNotes = []; if (extra.criticalNegativeEvent && score > 0) { confidence = Math.min(confidence, 45); confNotes.push('evento critico negativo ativo limita a confianca de previsao altista'); } if (extra.bearStructure && score > 0) { confidence = Math.min(confidence, 55); confNotes.push('estrutura medio/longo bearish limita a confianca de previsao altista'); }
+    const sigma = feat && feat.vol20 ? feat.vol20 : (feat && feat.atrPct ? feat.atrPct / 1.25 : null), band = sigma ? sigma * Math.sqrt(h) : null, center = band === null ? null : 0.5 * (score / 100) * band;
+    used.sort((a, b) => b.contribution - a.contribution); used.filter(u => u.contribution > 0).slice(0, 3).forEach(u => pos.push({ family: u.family, score: u.score })); used.slice().reverse().filter(u => u.contribution < 0).slice(0, 3).forEach(u => neg.push({ family: u.family, score: u.score }));
+    const inv = [], p = num(price); if (p !== null) { if (score >= thr) { if (extra.stop) inv.push({ type: 'CLOSE_BELOW', level: extra.stop, note: 'stop estrutural' }); if (extra.s1) inv.push({ type: 'CLOSE_BELOW', level: extra.s1, note: 'S1 perdido' }); } else if (score <= -thr) { if (extra.r1) inv.push({ type: 'CLOSE_ABOVE', level: extra.r1, note: 'R1 recuperado' }); if (feat && feat.sma21) inv.push({ type: 'CLOSE_ABOVE', level: rnd(feat.sma21, 4), note: 'MM21 recuperada' }); } }
+    return { horizon: h, direction: score >= thr ? 'BULLISH' : score <= -thr ? 'BEARISH' : 'NEUTRAL', score: Math.round(score), status: 'OK', bullishThreshold: thr, bearishThreshold: -thr, confidenceRaw: confidence, confidenceNotes: confNotes, confidenceLabel: 'UNCALIBRATED_RAW', coverage: rnd(coverage, 2), agreement: rnd(agree, 2), sigmaDailyPct: rnd(sigma, 3),
+      expectedMoveLow: band === null ? null : rnd(center - band, 2), expectedMoveHigh: band === null ? null : rnd(center + band, 2), expectedPriceLow: band === null || p === null ? null : rnd(p * (1 + (center - band) / 100), 2), expectedPriceHigh: band === null || p === null ? null : rnd(p * (1 + (center + band) / 100), 2), expectedMoveNote: 'faixa de 1 desvio historico (volatilidade 20d) deslocada pela direcao; descritiva, NAO e probabilidade', driversPositive: pos, driversNegative: neg, invalidation: inv, familiesUsed: used.map(u => u.family) };
+  }
+  // ---------- ORQUESTRADOR: dados -> features -> scores -> previsao -> acao ----------
+  function deriveGeometryFromBars(feat, ladder, price) {
+    const atr = feat.atr14, s1 = ladder.S1, r1 = ladder.resistances.find(x => x.strength >= LEVEL_MODERATE) || ladder.R1, atrStop = price - 2 * atr, stop = s1 && s1.price * 0.997 > atrStop ? s1.price * 0.997 : atrStop, atrT = price + 3 * atr, alvo = r1 && r1.price * 0.997 < atrT ? r1.price * 0.997 : atrT;
+    return buildAnalysisGeometry({ price, intraday: false, ind: { preco_atual: price, gestao_risco: { stop_sugerido: rnd(stop, 4), alvo_sugerido: rnd(alvo, 4) }, suporte_resistencia: { suporte: s1 ? s1.price : null, resistencia: r1 ? r1.price : null }, indicadores: { medias: { mm9: feat.sma9, mm21: feat.sma21, mm50: feat.sma50, mm200: feat.sma200 }, rsi: { rsi_ponderado: feat.rsi14 }, macd: feat.macd ? { macd: feat.macd.macd, signal: feat.macd.signal, histogram: feat.macd.hist, crossover: feat.macd.crossover } : null, bollinger: feat.boll ? { pctB: feat.boll.pctB } : null, atr: feat.atr14 } } });
+  }
+  function analyzePhase2(input) {
+    input = input || {}; const ctx = input.ctx || {}; let bars = (input.bars || []).filter(x => x && num(x.close) > 0); const price = num(input.price) !== null ? num(input.price) : (bars.length ? +bars[bars.length - 1].close : null);
+    if (price !== null && bars.length && input.asOf && bars[bars.length - 1].date !== input.asOf && String(bars[bars.length - 1].date) < String(input.asOf)) bars = bars.concat([{ date: input.asOf, open: price, high: price, low: price, close: price, volume: null }]); else if (price !== null && bars.length && input.overlayPrice) bars = bars.slice(0, -1).concat([Object.assign({}, bars[bars.length - 1], { close: price, high: Math.max(+bars[bars.length - 1].high || price, price), low: Math.min(+bars[bars.length - 1].low || price, price) })]);
+    const feat = featuresFromBars(bars, { intraday: !!input.intraday });
+    if (feat.insufficient) return { version: PHASE2_VERSION, status: 'INSUFFICIENT_DATA', ticker: input.ticker || null, entryAction: { action: 'WATCH', uiLabel: ACTION_LABEL.WATCH, blockers: ['DADOS_INSUFICIENTES'], reasons: ['menos de 30 barras'], upgradeRequires: [] }, predictions: {} };
+    const trend = trendStructure(feat.close, feat.sma9, feat.sma21, feat.sma50, feat.sma200), ladder = levelsLadder(feat, feat.close, { sr: ctx.sr }), free = freeUpside(ladder, feat.close);
+    const geometry = input.geometry || deriveGeometryFromBars(feat, ladder, feat.close), gatesEval = evaluateGates(geometry, { rsi: feat.rsi14, pctB: feat.boll ? feat.boll.pctB : null, macdCrossover: feat.macd.crossover });
+    const tq = targetQuality(geometry.target30d, feat.close, ladder, feat), setup = classifySetup(feat, ladder, trend), plan = entryPlan(geometry, feat, ladder, setup);
+    const aS = assetScore(feat, trend, ctx), eQ = evaluateEntryQuality(geometry, feat, { ladder, free, trend, setup }), asym = asymmetryScore(geometry, free, tq, plan.maxAcceptableEntry === null ? null : maxEntryForRR(geometry.stopPrice, geometry.target30d, MIN_RR_GATE));
+    const fam = predictionFamilies(feat, trend, ctx, geometry, ladder, free), ex = { stop: geometry.stopPrice, s1: ladder.S1 && ladder.S1.price, r1: ladder.R1 && ladder.R1.price, criticalNegativeEvent: !!ctx.criticalNegativeEvent, bearStructure: trend.trendMedium === 'BEARISH' || trend.trendLong === 'BEARISH' }, predictions = { 5: predictHorizon(5, fam, feat, feat.close, ex), 15: predictHorizon(15, fam, feat, feat.close, ex), 30: predictHorizon(30, fam, feat, feat.close, ex) };
+    const rrFail = !gatesEval.gates.find(x => x.id === 'rr') || gatesEval.gates.find(x => x.id === 'rr').status !== 'PASS', stopFail = geometry.stopRiskGate === 'FAIL';
+    const action = entryAction({ gates: { rrFail, stopFail }, integrityOk: geometry.integrityStatus === 'OK' && !ctx.integrityFail, asset: aS, entry: eQ, asym, pred15: predictions[15].score, setup, plan, trend, criticalNegativeEvent: !!ctx.criticalNegativeEvent, hasPosition: !!ctx.hasPosition, invalidationHit: !!ctx.hasPosition && geometry.stopPrice !== null && feat.close <= geometry.stopPrice });
+    return { version: PHASE2_VERSION, status: 'OK', ticker: input.ticker || null, asOf: feat.date, price: feat.close, trend, features: { rsi14: rnd(feat.rsi14, 2), rsiDelta3: rnd(feat.rsiDelta3, 2), macdHist: rnd(feat.macd.hist, 4), macdHistDelta: rnd(feat.macd.histDelta, 4), atrPct: rnd(feat.atrPct, 2), pctB: feat.boll ? rnd(feat.boll.pctB, 1) : null, vwapDiffPct: rnd(feat.vwapDiffPct, 2), vol20: rnd(feat.vol20, 3), ret1d: rnd(feat.ret1d, 2), ret5d: rnd(feat.ret5d, 2), ret20d: rnd(feat.ret20d, 2), rvol: rnd(feat.rvol, 2), volumeUsable: feat.volumeUsable, sma9: rnd(feat.sma9, 4), sma21: rnd(feat.sma21, 4), sma50: rnd(feat.sma50, 4), sma200: rnd(feat.sma200, 4) },
+      families: fam, ladder: { R1: ladder.R1, R2: ladder.R2, R3: ladder.R3, S1: ladder.S1, S2: ladder.S2, S3: ladder.S3 }, freeUpside: free, targetQuality: tq, setup, assetScore: aS, entryQuality: eQ, asymmetry: asym, plan, gates: { rrFail, stopFail, summary: gatesEval.text }, entryAction: action, predictions, geometry: { price: geometry.currentPrice, stop: geometry.stopPrice, target15: geometry.target15d, target30: geometry.target30d, rr15: geometry.rewardRisk15d, rr30: geometry.rewardRisk30d, downsidePct: geometry.downsidePct, stopRiskGate: geometry.stopRiskGate } };
+  }
+
+  // ---------- 12. SNAPSHOT IMUTAVEL (gravado ANTES do resultado; nenhum dado futuro) ----------
+  function stableStringify(o) { if (o === null || typeof o !== 'object') return JSON.stringify(o === undefined ? null : o); if (Array.isArray(o)) return '[' + o.map(stableStringify).join(',') + ']'; return '{' + Object.keys(o).sort().map(k => JSON.stringify(k) + ':' + stableStringify(o[k])).join(',') + '}'; }
+  function hashStr(s) { let h1 = 0x811c9dc5, h2 = 5381; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); h1 = Math.imul(h1 ^ c, 16777619) >>> 0; h2 = (Math.imul(h2, 33) + c) >>> 0; } return h1.toString(16).padStart(8, '0') + h2.toString(16).padStart(8, '0'); }
+  function deepFreeze(o) { if (o && typeof o === 'object' && !Object.isFrozen(o)) { Object.freeze(o); Object.keys(o).forEach(k => deepFreeze(o[k])); } return o; }
+  function createPredictionSnapshot(p2, meta) {
+    meta = meta || {}; if (!p2 || p2.status !== 'OK') return null;
+    const body = JSON.parse(JSON.stringify({ ticker: p2.ticker, timestamp: meta.timestamp || p2.asOf, asOf: p2.asOf, priceAtPrediction: p2.price, features: p2.features, families: p2.families,
+      assetScore: p2.assetScore.score, entryScore: p2.entryQuality.score, asymmetryScore: p2.asymmetry.score, setup: p2.setup.setup, entryAction: p2.entryAction.action,
+      prediction5d: p2.predictions[5], prediction15d: p2.predictions[15], prediction30d: p2.predictions[30], stop: p2.geometry.stop, R1: p2.ladder.R1 && p2.ladder.R1.price, R2: p2.ladder.R2 && p2.ladder.R2.price, R3: p2.ladder.R3 && p2.ladder.R3.price,
+      target15: p2.geometry.target15, target30: p2.geometry.target30, eventState: meta.eventState || null, marketRegime: p2.trend && p2.trend.trendRegime, sector: meta.sector || null, engineVersion: PHASE2_VERSION, analysisVersion: meta.analysisVersion || null }));
+    body.digest = hashStr(stableStringify(body)); body.predictionId = String(body.ticker) + '|' + String(body.asOf) + '|' + body.digest.slice(0, 8);
+    return deepFreeze(body);
+  }
+  function verifySnapshot(s) { if (!s || !s.digest) return false; const c = JSON.parse(JSON.stringify(s)); delete c.predictionId; const d = c.digest; delete c.digest; return hashStr(stableStringify(c)) === d; }
+  // armazenamento append-only (nunca sobrescreve id existente)
+  function appendSnapshot(store, snap, cap) { store = Array.isArray(store) ? store : []; if (!snap) return { store, added: false, reason: 'NO_SNAPSHOT' }; if (store.some(x => x.predictionId === snap.predictionId)) return { store, added: false, reason: 'DUPLICATE_ID' }; if (store.some(x => x.ticker === snap.ticker && x.asOf === snap.asOf)) return { store, added: false, reason: 'ALREADY_PREDICTED_FOR_DATE' }; const out = store.concat([snap]); const lim = cap || 2000; return { store: out.length > lim ? out.slice(out.length - lim) : out, added: true, reason: 'OK' }; }
+  function mergeSnapshotStores(a, b) { const m = new Map(); (a || []).concat(b || []).forEach(s => { if (s && s.predictionId && !m.has(s.predictionId)) m.set(s.predictionId, s); }); return Array.from(m.values()).sort((x, y) => String(x.asOf).localeCompare(String(y.asOf))); }
+  // ---------- 13. LABELS DE RESULTADO (apenas barras ESTRITAMENTE posteriores ao snapshot) ----------
+  const NEUTRAL_BAND_PCT = { 5: 1.5, 15: 2.5, 30: 3.5 };
+  function labelOutcome(snap, futureBars) {
+    const fb = (futureBars || []).filter(b => b && String(b.date) > String(snap.asOf) && num(b.close) > 0).sort((a, b) => String(a.date).localeCompare(String(b.date))), p0 = snap.priceAtPrediction, out = { predictionId: snap.predictionId, horizons: {} };
+    [5, 15, 30].forEach(h => {
+      if (fb.length < h) { out.horizons[h] = { status: 'PENDING', sessionsAvailable: fb.length }; return; }
+      const w = fb.slice(0, h), close = +w[h - 1].close, maxH = Math.max.apply(null, w.map(b => num(b.high) > 0 ? +b.high : +b.close)), minL = Math.min.apply(null, w.map(b => num(b.low) > 0 ? +b.low : +b.close)), pct = (x) => (x / p0 - 1) * 100;
+      let stopIdx = -1, tgtIdx = -1, ambiguous = false; const tgt = h <= 15 ? snap.target15 : snap.target30, stop = snap.stop;
+      w.forEach((b, k) => { const hi = num(b.high) > 0 ? +b.high : +b.close, lo = num(b.low) > 0 ? +b.low : +b.close; if (stopIdx < 0 && stop !== null && lo <= stop) stopIdx = k; if (tgtIdx < 0 && tgt !== null && hi >= tgt) tgtIdx = k; });
+      if (stopIdx >= 0 && tgtIdx >= 0 && stopIdx === tgtIdx) ambiguous = true; // mesma barra: conservador, stop primeiro
+      const hit = (lvl) => lvl !== null && lvl !== undefined && maxH >= lvl, ret = pct(close), pr = snap['prediction' + h + 'd'], band = NEUTRAL_BAND_PCT[h];
+      const realDir = ret >= band ? 'BULLISH' : ret <= -band ? 'BEARISH' : 'NEUTRAL';
+      out.horizons[h] = { status: 'LABELED', closeReturn: rnd(ret, 2), maxForwardReturn: rnd(pct(maxH), 2), maxForwardDrawdown: rnd(pct(minL), 2), MFE: rnd(pct(maxH), 2), MAE: rnd(pct(minL), 2), hitR1: hit(snap.R1), hitR2: hit(snap.R2), hitR3: hit(snap.R3), hitTarget: tgtIdx >= 0, hitStop: stopIdx >= 0,
+        targetBeforeStop: tgtIdx >= 0 && (stopIdx < 0 || tgtIdx < stopIdx), stopBeforeTarget: stopIdx >= 0 && (tgtIdx < 0 || stopIdx <= tgtIdx), ambiguousSameBar: ambiguous, realizedDirection: realDir, predictedDirection: pr ? pr.direction : null,
+        directionCorrect: pr && pr.status === 'OK' ? (pr.direction === realDir) : null, directionalHit: pr && pr.direction !== 'NEUTRAL' ? (pr.direction === 'BULLISH' ? ret > 0 : ret < 0) : null, expectedMoveInside: pr && pr.expectedMoveLow !== null && pr.expectedMoveLow !== undefined ? (ret >= pr.expectedMoveLow && ret <= pr.expectedMoveHigh) : null };
+    });
+    return out;
+  }
+  // ---------- 14. WALK-FORWARD (para cada D usa so barras <= D; compara com D+h; nao calibra no periodo avaliado) ----------
+  function walkForward(bars, opts) {
+    opts = opts || {}; const warm = opts.warmup || 200, step = opts.step || 5, snaps = [], labels = [];
+    for (let i = warm - 1; i < bars.length - 1; i += step) {
+      const past = bars.slice(0, i + 1), p2 = analyzePhase2({ ticker: opts.ticker || 'WF', bars: past, ctx: opts.ctx || {} }); if (p2.status !== 'OK') continue;
+      const s = createPredictionSnapshot(p2, { analysisVersion: 'walkforward' }), fut = bars.slice(i + 1); snaps.push(s); labels.push(labelOutcome(s, fut));
+    }
+    return { snapshots: snaps, labels };
+  }
+  // ---------- 15. CALIBRACAO: infra de amostra, expectancy e qualidade (probabilidade so com amostra suficiente) ----------
+  function calibrationStatus(n) { n = n || 0; return n < 30 ? 'UNCALIBRATED' : n < 100 ? 'LOW_SAMPLE' : n < 300 ? 'CALIBRATING' : 'CALIBRATED'; }
+  function expectancyR(hitRate, avgWinR, avgLossR) { if ([hitRate, avgWinR, avgLossR].some(x => num(x) === null)) return null; return hitRate * avgWinR - (1 - hitRate) * avgLossR; }
+  function scoreBand(s) { return s === null || s === undefined ? 'NA' : s <= -40 ? '<=-40' : s <= -15 ? '-40..-15' : s < 15 ? '-15..15' : s < 40 ? '15..40' : '>=40'; }
+  function predictionQuality(pairs, h, by) {
+    const rows = (pairs || []).filter(x => x.label && x.label.horizons[h] && x.label.horizons[h].status === 'LABELED'), key = (r) => by === 'band' ? scoreBand(r.snap['prediction' + h + 'd'].score) : by === 'regime' ? (r.snap.marketRegime || 'NA') : by === 'setup' ? (r.snap.setup || 'NA') : by === 'sector' ? (r.snap.sector || 'NA') : 'ALL', groups = {};
+    rows.forEach(r => { const k = key(r); (groups[k] = groups[k] || []).push(r); });
+    const out = {}; Object.keys(groups).forEach(k => { const g = groups[k], L = g.map(r => r.label.horizons[h]), dirs = L.filter(x => x.directionalHit !== null), n = g.length, st = calibrationStatus(n), wins = L.filter(x => x.closeReturn > 0), losses = L.filter(x => x.closeReturn <= 0), hr = n ? wins.length / n : null;
+      out[k] = { n, calibration: st, directionAccuracy: dirs.length ? rnd(dirs.filter(x => x.directionalHit).length / dirs.length, 3) : null, avgMFE: rnd(meanOf(L.map(x => x.MFE)), 2), avgMAE: rnd(meanOf(L.map(x => x.MAE)), 2), targetHitRate: rnd(L.filter(x => x.hitTarget).length / n, 3), stopHitRate: rnd(L.filter(x => x.hitStop).length / n, 3), targetBeforeStopRate: rnd(L.filter(x => x.targetBeforeStop).length / n, 3),
+        expectedMoveCoverage: (() => { const e = L.filter(x => x.expectedMoveInside !== null); return e.length ? rnd(e.filter(x => x.expectedMoveInside).length / e.length, 3) : null; })(), expectancyPct: hr === null ? null : rnd(expectancyR(hr, wins.length ? meanOf(wins.map(x => x.closeReturn)) : 0, losses.length ? Math.abs(meanOf(losses.map(x => x.closeReturn))) : 0), 3) }; });
+    return out;
+  }
+  // exibicao: NUNCA "X% de chance" antes de CALIBRATED
+  function displayConfidence(pred, n, calib) {
+    const st = calibrationStatus(n); if (!pred || pred.confidenceRaw === null || pred.confidenceRaw === undefined) return { status: st, text: 'indisponivel' };
+    if (st === 'CALIBRATED' && calib && num(calib.pUp) !== null) return { status: st, text: 'P(ALTA ' + pred.horizon + 'D) ~ ' + Math.round(calib.pUp * 100) + '% (amostra ' + n + ')' };
+    return { status: st, text: 'confidenceRaw ' + pred.confidenceRaw + ' (' + st + ', amostra ' + n + '; NAO e probabilidade)' };
+  }
+  // posterior Beta(1,1) simples sobre acertos direcionais, so se CALIBRATED
+  function calibratedPosterior(hits, n) { if (calibrationStatus(n) !== 'CALIBRATED') return { status: calibrationStatus(n), pUp: null }; return { status: 'CALIBRATED', pUp: (hits + 1) / (n + 2), n }; }
+
+
+  // ---------- bloco oficial da Fase 2 para o prompt e para o post-check (o LLM so explica) ----------
+  function fmtN(x, d) { return x === null || x === undefined || !Number.isFinite(+x) ? 'n/d' : (Math.round(x * Math.pow(10, d === undefined ? 2 : d)) / Math.pow(10, d === undefined ? 2 : d)).toFixed(d === undefined ? 2 : d); }
+  function phase2OfficialBlock(p2, nSamples) {
+    if (!p2 || p2.status !== 'OK') return '\nFASE2_STATUS=' + ((p2 && p2.status) || 'INDISPONIVEL') + ' (sem decisao de entrada)\n';
+    const L = p2.ladder, lv = (x) => x ? x.price + ' (' + x.source + ', ' + x.strengthLabel + ', ' + fmtN(x.distancePct, 2) + '%)' : 'n/d', pl = p2.plan, pr = (h) => { const q = p2.predictions[h]; return q.status !== 'OK' ? 'INSUFFICIENT_DATA' : q.direction + ' score=' + q.score + ' confidenceRaw=' + q.confidenceRaw + ' (' + calibrationStatus(nSamples || 0) + ') faixa=' + q.expectedMoveLow + '%..' + q.expectedMoveHigh + '%'; };
+    return '\n--- FASE 2 (OFICIAL - NAO ALTERE, NAO RECALCULE) ---\nACAO=' + p2.entryAction.action + ' (' + p2.entryAction.uiLabel + ') | SETUP=' + p2.setup.setup + '\nASSET_SCORE=' + (p2.assetScore.score === null ? 'N/A' : p2.assetScore.score) + ' | ENTRY_SCORE=' + p2.entryQuality.score + ' (' + p2.entryQuality.classification + ') | ASYMMETRY_SCORE=' + p2.asymmetry.score
+      + '\nZONA_IDEAL=' + (pl.idealEntryLow === null ? 'n/d (' + pl.zoneStatus + ')' : pl.idealEntryLow + ' - ' + pl.idealEntryHigh) + ' | PRECO_MAXIMO=' + (pl.maxAcceptableEntry === null ? 'n/d' : pl.maxAcceptableEntry) + ' (R/R minimo ' + pl.minRR + ') | STATUS_ZONA=' + pl.zoneStatus + (pl.tooExpensive ? ' | ENTRY_TOO_EXPENSIVE' : '')
+      + '\nR1=' + lv(L.R1) + ' | R2=' + lv(L.R2) + ' | R3=' + lv(L.R3) + ' | S1=' + lv(L.S1) + ' | S2=' + lv(L.S2) + ' | S3=' + lv(L.S3) + '\nFREE_UPSIDE=' + (p2.freeUpside.freeUpsidePct === null ? 'sem resistencia relevante' : fmtN(p2.freeUpside.freeUpsidePct, 2) + '%') + ' | QUALIDADE_ALVO=' + p2.targetQuality.quality
+      + '\nPREDICAO_5D=' + pr(5) + '\nPREDICAO_15D=' + pr(15) + '\nPREDICAO_30D=' + pr(30) + '\nBLOQUEIOS=' + (p2.entryAction.blockers.join(', ') || 'nenhum') + '\nGATILHO=' + (pl.trigger ? JSON.stringify(pl.trigger) : 'n/d') + ' | INVALIDACAO=' + (pl.invalidation ? 'fechamento abaixo de ' + pl.invalidation.level : 'n/d')
+      + '\nREGRAS: confidenceRaw NAO e probabilidade; nunca escreva "X% de chance" enquanto a amostra nao estiver CALIBRATED. Nao recomende "comprar agora" se ACAO != BUY_NOW. Nao defina zona, preco maximo, niveis, alvos nem previsao: copie os valores oficiais.\n';
+  }
+  const api = { phase2OfficialBlock, maxEntryForRR, featuresFromBars, levelsLadder, freeUpside, targetQuality, classifySetup, assetScore, evaluateEntryQuality, asymmetryScore, entryPlan, entryAction, predictionFamilies, predictHorizon, analyzePhase2, createPredictionSnapshot, verifySnapshot, appendSnapshot, mergeSnapshotStores, labelOutcome, walkForward, calibrationStatus, expectancyR, predictionQuality, displayConfidence, calibratedPosterior, PHASE2_VERSION,
+    ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
     num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, maDistance, MA_TOLERANCE_PCT, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, riskDomainOf, evaluateGates, MIN_RR_GATE, stopRiskGate, MAX_DOWNSIDE_PCT, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessMetric, fundMetric, METRIC_SPEC, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
@@ -3208,7 +3542,7 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
   const semUsd = !!(fctx && fctx.macro && fctx.macro.priorities && !fctx.macro.dollarRelevant); // locadora sem divida em moeda estrangeira comprovada: dolar nao e fator central
   const usdCtxAnalise = (usdCache && !semUsd) ? buildUSDContext(usdCache) : "";
   // Valores oficiais deterministicos (unica fonte numerica). O LLM interpreta; nao calcula.
-  const regraAlvo = AtlasCore.officialBlock(geo)
+  const regraAlvo = AtlasCore.officialBlock(geo) + AtlasCore.phase2OfficialBlock(geo.phase2, geo.phase2Samples)
     + "\nREGRAS NUMERICAS (OBRIGATORIAS):\n"
     + "- Voce NAO define nem recalcula alvo, stop, upside, downside ou R/R. NAO retorne esses numeros no JSON (o sistema preenche com os valores oficiais acima).\n"
     + "- Ao citar qualquer numero desses no texto, copie exatamente o valor oficial. Ao citar medias, use apenas ABOVE/BELOW dos campos PRICE_VS_MM*; se UNKNOWN, nao comente.\n"
@@ -3516,6 +3850,44 @@ async function callClaudeGuarded(buildPrompt, geo, ticker) {
 
 // As travas R/R e RSI exibidas na analise vem do calculo deterministico (calcTravas), nunca do booleano do LLM.
 // Demais travas do JSON (vol, idx, evt, conc, atr) ainda sao julgamento do LLM: pendencia registrada no relatorio.
+// ---- FASE 2: snapshots imutaveis de predicao (append-only; local + remoto best-effort via /api/operacoes) ----
+const PRED_KEY = "atlas_prediction_snapshots_v1";
+function loadPredSnapshots() { try { return JSON.parse(localStorage.getItem(PRED_KEY) || "[]") || []; } catch (e) { return []; } }
+function storePredictionSnapshot(p2, meta) {
+  const snap = AtlasCore.createPredictionSnapshot(p2, meta); if (!snap) return null;
+  const r = AtlasCore.appendSnapshot(loadPredSnapshots(), snap, 2000);
+  if (r.added) { try { localStorage.setItem(PRED_KEY, JSON.stringify(r.store)); } catch (e) {} pushPredSnapshots(snap); }
+  return r;
+}
+async function pushPredSnapshots(snap) {
+  try {
+    const g = await fetch("/api/operacoes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao: "GET", key: PRED_KEY }) }).then(x => x.json()).catch(() => null);
+    const remote = g && g.ok && Array.isArray(g.data) ? g.data : [], merged = AtlasCore.mergeSnapshotStores(remote, [snap]).slice(-2000);
+    await fetch("/api/operacoes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao: "SET_RAW", key: PRED_KEY, data: merged }) });
+  } catch (e) { /* best-effort */ }
+}
+function entryDecisionHtml(p2, nS) {
+  if (!p2) return "";
+  const box = (inner) => '<div style="background:var(--card);border:1px solid var(--border);padding:14px;margin:10px 0;font-family:monospace;font-size:11px;line-height:1.7">' + inner + '</div>';
+  const title = '<div style="font-family:Rajdhani,sans-serif;font-size:13px;letter-spacing:2px;color:var(--dim);margin-bottom:8px">DECISAO DE ENTRADA</div>';
+  if (p2.status !== "OK") return box(title + 'Fase 2 indisponivel: ' + (p2.status || "") + (p2.error ? " (" + p2.error + ")" : ""));
+  const ac = p2.entryAction, col = /^BUY/.test(ac.action) ? "var(--green)" : (ac.action === "AVOID" || ac.action === "EXIT") ? "var(--red)" : "var(--yellow)", pl = p2.plan, L = p2.ladder, st = AtlasCore.calibrationStatus(nS || 0);
+  const lv = (x) => x ? x.price + " (" + x.source + ", " + x.strengthLabel + ", " + x.distancePct + "%)" : "n/d";
+  const pr = (h) => { const q = p2.predictions[h]; if (!q || q.status !== "OK") return h + "D: dados insuficientes"; return h + "D: " + q.direction + " | score " + q.score + " | confidenceRaw " + q.confidenceRaw + " (" + st + ", NAO e probabilidade) | faixa " + q.expectedMoveLow + "% a " + q.expectedMoveHigh + "%"; };
+  const drv = (h) => { const q = p2.predictions[h]; if (!q || q.status !== "OK") return ""; return (q.driversPositive || []).map(x => "+" + x.family).concat((q.driversNegative || []).map(x => "-" + x.family)).join(" "); };
+  return box(title
+    + '<div style="font-size:18px;font-weight:700;color:' + col + '">' + ac.uiLabel + '</div>'
+    + 'Asset ' + (p2.assetScore.score === null ? "N/A" : p2.assetScore.score) + ' | Entry ' + p2.entryQuality.score + ' (' + p2.entryQuality.classification + ') | Assimetria ' + p2.asymmetry.score + ' | SETUP ' + p2.setup.setup + '<br>'
+    + 'ZONA IDEAL: ' + (pl.idealEntryLow === null ? "n/d (" + pl.zoneStatus + ")" : pl.idealEntryLow + " - " + pl.idealEntryHigh) + ' | PRECO MAXIMO: ' + (pl.maxAcceptableEntry === null ? "n/d" : pl.maxAcceptableEntry) + (pl.tooExpensive ? ' <span style="color:var(--red)">ENTRY_TOO_EXPENSIVE</span>' : '') + '<br>'
+    + 'R1 ' + lv(L.R1) + ' | R2 ' + lv(L.R2) + ' | R3 ' + lv(L.R3) + '<br>S1 ' + lv(L.S1) + ' | S2 ' + lv(L.S2) + ' | S3 ' + lv(L.S3) + '<br>'
+    + 'STOP ESTRUTURAL: ' + p2.geometry.stop + ' | FREE UPSIDE: ' + (p2.freeUpside.freeUpsidePct === null ? "sem resistencia relevante" : p2.freeUpside.freeUpsidePct + "%") + ' | ALVO: ' + p2.targetQuality.quality + '<br>'
+    + [5, 15, 30].map(h => pr(h) + ' <span style="color:var(--dim)">' + drv(h) + '</span>').join("<br>") + '<br>'
+    + 'GATILHO: ' + (pl.trigger ? (pl.trigger.type === "CLOSE_ABOVE" ? "fechamento acima de " + pl.trigger.level : "preco na zona " + pl.trigger.low + " - " + pl.trigger.high) + " + " + pl.trigger.requires.join("; ") : "n/d") + '<br>'
+    + 'INVALIDACAO: ' + (pl.invalidation ? "fechamento abaixo de " + pl.invalidation.level : "n/d") + '<br>'
+    + (ac.blockers.length ? '<span style="color:var(--red)">BLOQUEIOS: ' + ac.blockers.join(", ") + '</span><br>' : '')
+    + '<span style="color:var(--sub)">' + (ac.reasons || []).join(" | ") + '</span>');
+}
+
 function applyDeterministicTravas(data, indicators, quote, geometry) {
   if (!data) return data;
   const tc = calcTravas(indicators, quote, null, geometry);
@@ -3589,6 +3961,13 @@ async function analyze(tickerOverride) {
     fres.provenance = AtlasCore.provenanceLog([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)]); // todos os candidatos por campo (valor/host/tipo/status) para auditar a fonte vencedora
     console.info("[ATLAS][FUND][PROVENANCE]", ticker, fres.provenance, fb && fb.diagnostics);
     if (fres.errors.length || fres.conflicts.length) console.warn("[ATLAS][FUNDAMENTOS]", ticker, { errors: fres.errors, conflicts: fres.conflicts });
+    // FASE 2: decisao de entrada/predicao (deterministica; o LLM so explica). Usa a mesma geometria canonica da Fase 1.
+    try {
+      const evs = ev.events || [], p2ctx = { criticalNegativeEvent: evs.some(e => e.relevance === "CRITICAL" && e.impact === "NEGATIVE"), eventBias: (ev.netEventBias === null || ev.netEventBias === undefined) ? null : ev.netEventBias * 100, fundamentalAllowed: !!fcov.scoreAllowed, fundamentalScore: fscore.score, integrityFail: !!fcov.integrityError, sr: indicators && indicators.suporte_resistencia };
+      const p2 = AtlasCore.analyzePhase2({ ticker, bars: indicators && indicators.historico_recente, price: quote && quote.price, asOf: todayISO, overlayPrice: true, intraday: !!geometry.intraday, geometry, ctx: p2ctx });
+      geometry.phase2 = p2; geometry.phase2Samples = (loadPredSnapshots().filter(s => s.ticker === ticker).length);
+      console.info("[ATLAS][FASE2]", ticker, p2.status, p2.entryAction && p2.entryAction.action, p2.setup && p2.setup.setup);
+    } catch (e2) { geometry.phase2 = { status: "ERRO", error: String(e2 && e2.message) }; console.warn("[ATLAS][FASE2] erro", e2 && e2.message); }
     const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | NET_EVENT_BIAS="+(ev.netEventBiasLabel||ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
     const activeBlock = (ev.persistence && ev.persistence.activeCount) ? "\n--- EVENTOS_ATIVOS (memoria; "+ev.persistence.activeCount+" ativo(s), "+ev.persistence.fromMemory+" por persistencia) ---\n"+ev.events.map(e=>"- ["+e.relevance+"/"+e.impact+"] "+e.title+" ("+e.date+") ativo ate "+e.eventValidUntil+" | decay "+e.eventDecay).join("\n")+"\nNAO escreva SEM_CATALISADOR enquanto houver evento ativo; um retorno pequeno hoje NAO invalida evento material recente.\n" : "";
     const ledgerBlock = activeBlock + ((ev.riskLedger && ev.riskLedger.entries.length) ? "\n--- RISK_LEDGER (oficial; cada fator penalizado UMA vez) ---\n"+ev.riskLedger.entries.map(e=>"- "+e.riskFactorId+" | dominio="+e.domain+" | contabilizado em "+(e.penaltyBookedIn||"n/d")+" | peso "+e.penaltyWeight+" | confirmacoes de noticia "+e.newsConfirmations).join("\n")+"\nPROIBIDO penalizar de novo, em MACRO/NOTICIAS/FUNDAMENTOS, um fator ja listado aqui; noticia repetida so aumenta confianca/relevancia.\n" : "");
@@ -3610,6 +3989,7 @@ async function analyze(tickerOverride) {
     clearInterval(iv);
     document.getElementById("loadA").style.display = "none";
     applyDeterministicTravas(data, indicators, quote, geometry);
+    data.phase2 = geometry.phase2; try { storePredictionSnapshot(geometry.phase2, { eventState: ev && ev.state, analysisVersion: AtlasCore.ENGINE_SCHEMA_VERSION, sector: fundamentals && fundamentals.setor }); } catch (e3) { console.warn('[ATLAS][SNAPSHOT]', e3 && e3.message); }
     // Salva ultima analise para pre-preencher abertura de posicao
     window._ultimaAnalise = { data, quote, indicators, ticker, fundamentals, geometry };
     // Aviso fora do pregao
@@ -3749,7 +4129,8 @@ function renderResult(d, quote, indicators, geometry) {
   // Integridade: PRE_DECISION_CHECK ja rodou na geometria. Estrutura impossivel/ausente bloqueia o sinal.
   const _bloqueado = geo.integrityStatus === "ERRO_DE_INTEGRIDADE" || geo.integrityStatus === "DADOS_INSUFICIENTES";
   if (geo.integrityStatus !== "OK") console.warn("[ATLAS][INTEGRIDADE]", d.ticker, geo.integrityStatus, geo.integrityErrors);
-  const sig = _bloqueado ? (geo.integrityStatus === "DADOS_INSUFICIENTES" ? "DADOS_INSUFICIENTES" : "ERRO_DE_INTEGRIDADE") : (d.sinal || "AGUARDA");
+  const sig0 = _bloqueado ? (geo.integrityStatus === "DADOS_INSUFICIENTES" ? "DADOS_INSUFICIENTES" : "ERRO_DE_INTEGRIDADE") : (d.sinal || "AGUARDA");
+  const sig = (geo.phase2 && geo.phase2.status === "OK" && !/^BUY/.test(geo.phase2.entryAction.action) && String(sig0).includes("COMPRA")) ? "AGUARDA" : sig0; // Fase 2: sinal legado so e REBAIXADO, nunca promovido
   const sigC = sig.includes("COMPRA") ? "var(--green)" : sig==="VENDA" ? "var(--red)" : "var(--yellow)";
   const hiColor = sigC;
   const consO = AtlasCore.consensusCount(d.sis, sig), cons = consO.agree;
@@ -3946,7 +4327,7 @@ function renderResult(d, quote, indicators, geometry) {
     ? '<button onclick="adicionarMonitor(\''+d.ticker+'\',\''+( d.preco||"")+'\')" style="width:100%;background:rgba(255,153,0,.08);border:1px solid rgba(255,153,0,.3);color:#ff9900;padding:10px;font-family:Rajdhani,sans-serif;font-size:12px;font-weight:700;letter-spacing:2px;cursor:pointer;margin-bottom:8px;">MONITORAR | AGUARDAR GATILHO</button>'
     : "";
 
-  return btnAbrirPos + btnMonitorar + funRealCard + qBadge + reversaoBanner + volumeSuspeitoBanner + hero + sis + trav + temp + indCard + tecFun + catRis + cen + prof + macro;
+  return btnAbrirPos + btnMonitorar + funRealCard + qBadge + reversaoBanner + volumeSuspeitoBanner + hero + entryDecisionHtml(geo.phase2, geo.phase2Samples) + sis + trav + temp + indCard + tecFun + catRis + cen + prof + macro;
 }
 
 async function atualizarCotacoesCarteira() {
