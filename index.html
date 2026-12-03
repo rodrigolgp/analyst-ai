@@ -283,6 +283,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 
   <!-- CONFIG -->
   <div id="tab-config" style="display:none;">
+    <div style="background:var(--card);border:1px solid var(--border);padding:12px;margin-bottom:16px;"><div style="font-family:'Rajdhani',sans-serif;font-size:12px;font-weight:700;letter-spacing:2px;color:var(--dim);margin-bottom:6px;">BUILD</div><div id="buildInfo" style="font-family:monospace;font-size:10px;color:var(--sub);word-break:break-all;">carregando...</div></div>
     <div style="background:var(--card);border:1px solid rgba(0,255,136,.3);padding:18px;margin-bottom:16px;">
       <div style="font-family:'Rajdhani',sans-serif;font-size:14px;font-weight:700;letter-spacing:2px;color:var(--green);margin-bottom:8px;">CACHE DE INDICADORES</div>
       <div id="precalcStatus" style="font-family:monospace;font-size:10px;color:var(--dim);margin-bottom:12px;">Verificando cache...</div>
@@ -1392,6 +1393,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   const MM_RE = /\b(acima|abaixo)\s+d[aeo]s?\s+(?:a\s+)?(?:mm|m[eé]dias?(?:\s+m[oó]v(?:eis|el))?)\s*((?:\d+\s*(?:,|e|\/|ou)?\s*(?:mm\s*)?)+)/gi;
   function postLLMCheck(text, g) {
     const out = [], t = String(text || '');
+    if (g && g.fundamentalBasis && g.fundamentalBasis.ebitda && g.fundamentalBasis.netDebtEbitda && g.fundamentalBasis.ebitda.basis !== 'LTM') { const B = g.fundamentalBasis, vN = B.netDebt ? numVariants(B.netDebt.value, 'mi') : null, vE = numVariants(B.ebitda.value, 'mi'), vR = numVariants(B.netDebtEbitda.value, 'x');
+      t.split(/\.\s+|;|\n/).forEach(sn => { if ((vN === null || hasNumber(sn, vN)) && hasNumber(sn, vE) && hasNumber(sn, vR) && /em rela[cç][aã]o a|dividid[oa] por|resultando em|resulta em|equivale|÷|=/i.test(sn)) out.push({ severity: 'BLOCK', issue: 'Texto deriva DL/EBITDA dividindo divida liquida (' + (B.netDebt ? B.netDebt.basis + ', ' + B.netDebt.period : 'base n/d') + ') por EBITDA ' + B.ebitda.basis + ' (' + B.ebitda.period + '): bases incompativeis com ' + B.netDebtEbitda.basis + '. Use apenas: "' + leverageSentence(B) + '"' }); }); }
     if (g && g.phase2 && g.phase2.status === 'OK') { const p2 = g.phase2, act = p2.entryAction.action, nS = g.phase2Samples || 0;
       if (act !== 'BUY_NOW' && /comprar agora|compre agora|entrada imediata|entre agora|buy[_ ]now/i.test(t) && !/(n[aã]o|evite|sem) (?:\w+ ){0,3}(?:comprar agora|compre agora)/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto recomenda entrada imediata mas a acao oficial e ' + act + ' (' + p2.entryAction.uiLabel + ').' });
       if (calibrationStatus(nS) !== 'CALIBRATED' && /\d+(?:[.,]\d+)?\s*%\s*de\s*(?:chance|probabilidade)|probabilidade\s*(?:de|da)\s*(?:alta|queda|subir|cair)[^.]{0,30}\d+\s*%|P\(\s*(?:ALTA|UP)/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Probabilidade numerica citada sem calibracao (amostra ' + nS + ' < 300): usar apenas confidenceRaw.' });
@@ -1854,6 +1857,29 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   function calibratedPosterior(hits, n) { if (calibrationStatus(n) !== 'CALIBRATED') return { status: calibrationStatus(n), pDirectionCorrect: null }; return { status: 'CALIBRATED', metric: 'P_DIRECTION_CORRECT', pDirectionCorrect: (hits + 1) / (n + 2), n }; }
 
 
+
+  // ---------- v2.0.1: BASE/PERIODO dos fundamentos (o LLM nao pode construir relacoes entre metricas de bases diferentes) ----------
+  const LTM_RE = /LTM|12M|TTM/i, BAD_FUND_STATUS = ['CONFLICT', 'INTEGRITY_ERROR', 'ENTITY_MISMATCH', 'METRIC_MISMATCH'];
+  function fundamentalBasis(fields) {
+    const get = (k) => { const f = fields && fields[k]; return f && f.value !== null && f.value !== undefined && BAD_FUND_STATUS.indexOf(f.status) < 0 ? f : null; };
+    const src = (f) => f.status === 'VERIFIED_PRIMARY' ? 'RI' : (f.sourceType || 'fonte secundaria'), out = {}, nd = get('netDebt'), eb = get('ebitda'), r = get('netDebtEbitda');
+    if (nd) out.netDebt = { value: nd.value, unit: 'R$ mi', period: nd.period || null, basis: 'BALANCE_SHEET', source: src(nd) };
+    if (eb) out.ebitda = { value: eb.value, unit: 'R$ mi', period: eb.period || null, basis: LTM_RE.test(String(eb.period || '')) ? 'LTM' : 'QUARTER', source: src(eb) };
+    if (r) { const mm = r.metricMeta || {}, den = mm.denominator || null, cov = /COVENANT/.test(den || ''), ltm = cov || /LTM/.test(den || '') || LTM_RE.test(String(r.period || '')), per = r.period || null;
+      out.netDebtEbitda = { value: r.value, unit: 'x', period: per ? (ltm && !LTM_RE.test(per) ? per + ' LTM' : per) : null, basePeriod: per ? String(per).replace(/\s*LTM\s*/i, '').trim() : null, basis: cov ? 'LTM_COVENANT' : ltm ? 'LTM' : 'UNSPECIFIED', numerator: mm.numerator || 'NET_DEBT', denominator: den || (cov ? 'EBITDA_LTM_COVENANT' : ltm ? 'EBITDA_LTM' : null), source: src(r) }; }
+    return out;
+  }
+  function leverageSentence(basis) { const r = basis && basis.netDebtEbitda; if (!r) return null; const ltm = r.basis === 'LTM' || r.basis === 'LTM_COVENANT'; return 'Divida Liquida/EBITDA' + (ltm ? ' LTM' : '') + ': ' + String(Math.round(r.value * 100) / 100).replace('.', ',') + 'x (' + (r.basePeriod || 'periodo n/d') + ' · ' + r.source + ').'; }
+  function fundamentalBasisBlock(fields) {
+    const b = fundamentalBasis(fields); if (!b.netDebt && !b.ebitda && !b.netDebtEbitda) return '';
+    const ln = (k, x) => k + ': value=' + x.value + ' ' + x.unit + ' | period=' + x.period + ' | basis=' + x.basis + (x.numerator ? ' | numerator=' + x.numerator + ' | denominator=' + x.denominator : '') + ' | fonte=' + x.source;
+    return '\n--- BASE/PERIODO DAS METRICAS (oficial) ---\n' + Object.keys(b).map(k => ln(k, b[k])).join('\n') + '\nPROIBIDO derivar netDebtEbitda dividindo netDebt por ebitda (bases/periodos diferentes: balanco x trimestre x LTM/covenant). NUNCA escreva "X / Y = Z" nem "em relacao a" para ligar essas metricas.'
+      + (b.netDebtEbitda ? '\nFRASE OFICIAL (copie literalmente ao citar alavancagem): "' + leverageSentence(b) + '"' : '') + '\n';
+  }
+  function numVariants(v, kind) { const s = new Set(), r = Math.round(v); s.add(String(r)); s.add(String(r).replace(/\B(?=(\d{3})+(?!\d))/g, '.'));
+    if (kind === 'mi') { const bi = v / 1000; [1, 2, 3].forEach(d => { const x = bi.toFixed(d); s.add(x); s.add(x.replace('.', ',')); }); } else { const x = (+v).toFixed(2); s.add(x); s.add(x.replace('.', ',')); }
+    return Array.from(s); }
+  const hasNumber = (text, vars) => vars.some(x => new RegExp('(^|[^0-9.,])' + x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![0-9])').test(text));
   // ---------- bloco oficial da Fase 2 para o prompt e para o post-check (o LLM so explica) ----------
   function fmtN(x, d) { return x === null || x === undefined || !Number.isFinite(+x) ? 'n/d' : (Math.round(x * Math.pow(10, d === undefined ? 2 : d)) / Math.pow(10, d === undefined ? 2 : d)).toFixed(d === undefined ? 2 : d); }
   function phase2OfficialBlock(p2, nSamples) {
@@ -1865,7 +1891,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + '\nPREDICAO_5D=' + pr(5) + '\nPREDICAO_15D=' + pr(15) + '\nPREDICAO_30D=' + pr(30) + '\nBLOQUEIOS=' + (p2.entryAction.blockers.join(', ') || 'nenhum') + '\nGATILHO=' + (pl.trigger ? JSON.stringify(pl.trigger) : 'n/d') + ' | INVALIDACAO=' + (pl.invalidation ? 'fechamento abaixo de ' + pl.invalidation.level : 'n/d')
       + '\nREGRAS: confidenceRaw NAO e probabilidade; nunca escreva "X% de chance" enquanto a amostra nao estiver CALIBRATED. Nao recomende "comprar agora" se ACAO != BUY_NOW. Nao defina zona, preco maximo, niveis, alvos nem previsao: copie os valores oficiais.\n';
   }
-  const api = { phase2OfficialBlock, maxEntryForRR, featuresFromBars, levelsLadder, freeUpside, targetQuality, classifySetup, assetScore, evaluateEntryQuality, asymmetryScore, entryPlan, entryAction, predictionFamilies, predictHorizon, analyzePhase2, createPredictionSnapshot, verifySnapshot, appendSnapshot, mergeSnapshotStores, labelOutcome, walkForward, calibrationStatus, expectancyR, predictionQuality, displayConfidence, calibratedPosterior, PHASE2_VERSION,
+  const api = { fundamentalBasis, leverageSentence, fundamentalBasisBlock, phase2OfficialBlock, maxEntryForRR, featuresFromBars, levelsLadder, freeUpside, targetQuality, classifySetup, assetScore, evaluateEntryQuality, asymmetryScore, entryPlan, entryAction, predictionFamilies, predictHorizon, analyzePhase2, createPredictionSnapshot, verifySnapshot, appendSnapshot, mergeSnapshotStores, labelOutcome, walkForward, calibrationStatus, expectancyR, predictionQuality, displayConfidence, calibratedPosterior, PHASE2_VERSION,
     ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
     num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, maDistance, MA_TOLERANCE_PCT, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, riskDomainOf, evaluateGates, MIN_RR_GATE, stopRiskGate, MAX_DOWNSIDE_PCT, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessMetric, fundMetric, METRIC_SPEC, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
@@ -1873,6 +1899,11 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
 /* ATLAS-ENGINE-END */
+const APP_VERSION = '2.0.1';
+const BUILD_ID = '2.0.1+1f4c77ee';
+function buildInfoText() { return "APP_VERSION=" + APP_VERSION + " | ENGINE_SCHEMA_VERSION=" + AtlasCore.ENGINE_SCHEMA_VERSION + " | PHASE2_VERSION=" + AtlasCore.PHASE2_VERSION + " | BUILD_ID=" + BUILD_ID; }
+function showBuildInfo() { try { console.info("[ATLAS][BUILD]", BUILD_ID, AtlasCore.ENGINE_SCHEMA_VERSION, AtlasCore.PHASE2_VERSION); var el = document.getElementById("buildInfo"); if (el) el.textContent = buildInfoText(); } catch (e) {} }
+try { if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("DOMContentLoaded", showBuildInfo); } catch (e) {}
 </script>
 <script>
 
@@ -1982,7 +2013,7 @@ function buildFundamentalsContext(res, cov, model, extra) {
   const hdr = cov ? "MODELO="+(model||cov.model)+" | COBERTURA="+cov.status+" ("+cov.coveragePct+"%, ponderada "+cov.weightedCoveragePct+"%) | QUALIDADE="+cov.dataQuality+(cov.groupsMissing.length?" | GRUPOS AUSENTES: "+cov.groupsMissing.join(", "):"")+"\n" : "";
   const conf = (res.conflicts||[]).map(x => "- CONFLITO "+x.field+": "+(x.resolution==="SECONDARY_CONFLICT_EXCLUDED" ? "fontes secundarias divergentes -> campo EXCLUIDO (sem fonte primaria)" : "valor de fonte "+x.rejectedSource+" divergia da fonte primaria "+x.primarySource+" ("+x.primaryPeriod+") -> "+x.resolution+" (valor divergente descartado)")).join("\n");
   const errs = (res.errors||[]).map(e => "- FUNDAMENTAL_INTEGRITY_ERROR "+e.field+": "+(e.detail || ("valor externo incompativel com "+e.numerator+"/receita liquida - DESCARTADO; use a margem calculada acima"))).join("\n");
-  return "\n--- DADOS FUNDAMENTALISTAS (validados; fonte primaria RI/CVM/B3 vence) ---\n"+hdr+(extra||"")+lines.join("\n")+"\n"+(conf?conf+"\n":"")+(errs?errs+"\n":"")
+  return "\n--- DADOS FUNDAMENTALISTAS (validados; fonte primaria RI/CVM/B3 vence) ---\n"+hdr+(extra||"")+lines.join("\n")+"\n"+(conf?conf+"\n":"")+(errs?errs+"\n":"")+AtlasCore.fundamentalBasisBlock(res.fields)
     + "REGRAS: use SOMENTE estes valores; nao cite valores descartados/em conflito; margens de denominadores distintos (consolidada x rental x usados) NUNCA se misturam; nao misture periodos. NAO classifique margem como critica/boa/ruim sem benchmark (historico da empresa, pares, YoY/QoQ): diga apenas 'baixa/moderada/elevada em termos absolutos; avaliar no contexto setorial'. O campo JSON 'fun' sera preenchido pelo sistema: deixe-o vazio.\n";
 }
 
@@ -3866,11 +3897,13 @@ async function pushPredSnapshots(snap) {
     await fetch("/api/operacoes", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ acao: "SET_RAW", key: PRED_KEY, data: merged }) });
   } catch (e) { /* best-effort */ }
 }
-function entryDecisionHtml(p2, nS) {
-  if (!p2) return "";
+function entryDecisionHtml(p2, nS) { try { return entryDecisionHtmlInner(p2, nS); } catch (e) { return unavailableBox("erro de renderizacao: " + (e && e.message)); } }
+function unavailableBox(reason) { return '<div style="background:var(--card);border:1px solid rgba(255,51,85,.4);padding:14px;margin:10px 0;font-family:monospace;font-size:11px;line-height:1.7"><div style="font-family:Rajdhani,sans-serif;font-size:13px;letter-spacing:2px;color:var(--red)">FASE 2 INDISPONIVEL</div>motivo=' + String(reason) + '</div>'; }
+function entryDecisionHtmlInner(p2, nS) {
+  if (!p2) return unavailableBox("geometry.phase2 ausente (analyze nao calculou a Fase 2)");
   const box = (inner) => '<div style="background:var(--card);border:1px solid var(--border);padding:14px;margin:10px 0;font-family:monospace;font-size:11px;line-height:1.7">' + inner + '</div>';
   const title = '<div style="font-family:Rajdhani,sans-serif;font-size:13px;letter-spacing:2px;color:var(--dim);margin-bottom:8px">DECISAO DE ENTRADA</div>';
-  if (p2.status !== "OK") return box(title + 'Fase 2 indisponivel: ' + (p2.status || "") + (p2.error ? " (" + p2.error + ")" : ""));
+  if (p2.status !== "OK") return unavailableBox((p2.status || "status desconhecido") + (p2.error ? " - " + p2.error : "") + (p2.entryAction && p2.entryAction.reasons ? " - " + p2.entryAction.reasons.join("; ") : ""));
   const ac = p2.entryAction, col = /^BUY/.test(ac.action) ? "var(--green)" : (ac.action === "AVOID" || ac.action === "EXIT") ? "var(--red)" : "var(--yellow)", pl = p2.plan, L = p2.ladder, st = AtlasCore.calibrationStatus(nS || 0);
   const lv = (x) => x ? x.price + " (" + x.source + ", " + x.strengthLabel + ", " + x.distancePct + "%)" : "n/d";
   const pr = (h) => { const q = p2.predictions[h]; if (!q || q.status !== "OK") return h + "D: dados insuficientes"; return h + "D: " + q.direction + " | score " + q.score + " | confidenceRaw " + q.confidenceRaw + " (" + st + ", NAO e probabilidade) | faixa " + q.expectedMoveLow + "% a " + q.expectedMoveHigh + "%"; };
@@ -3900,6 +3933,7 @@ function applyDeterministicTravas(data, indicators, quote, geometry) {
 }
 
 async function analyze(tickerOverride) {
+  console.info("[ATLAS][BUILD]", BUILD_ID, AtlasCore.ENGINE_SCHEMA_VERSION, AtlasCore.PHASE2_VERSION);
   const ticker = (tickerOverride || document.getElementById("tickerInput").value).trim().toUpperCase();
   if (!ticker) return;
   const mp = parseFloat(document.getElementById("manualPrice").value) || null;
@@ -3961,6 +3995,7 @@ async function analyze(tickerOverride) {
     fres.provenance = AtlasCore.provenanceLog([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)]); // todos os candidatos por campo (valor/host/tipo/status) para auditar a fonte vencedora
     console.info("[ATLAS][FUND][PROVENANCE]", ticker, fres.provenance, fb && fb.diagnostics);
     if (fres.errors.length || fres.conflicts.length) console.warn("[ATLAS][FUNDAMENTOS]", ticker, { errors: fres.errors, conflicts: fres.conflicts });
+    geometry.fundamentalBasis = AtlasCore.fundamentalBasis(fres.fields); // base/periodo das metricas (post-check bloqueia DL/EBITDA construido por divisao entre bases diferentes)
     // FASE 2: decisao de entrada/predicao (deterministica; o LLM so explica). Usa a mesma geometria canonica da Fase 1.
     try {
       const evs = ev.events || [], p2ctx = { criticalNegativeEvent: evs.some(e => e.relevance === "CRITICAL" && e.impact === "NEGATIVE"), eventBias: (ev.netEventBias === null || ev.netEventBias === undefined) ? null : ev.netEventBias * 100, fundamentalAllowed: !!fcov.scoreAllowed, fundamentalScore: fscore.score, integrityFail: !!fcov.integrityError, sr: indicators && indicators.suporte_resistencia };
@@ -3989,7 +4024,7 @@ async function analyze(tickerOverride) {
     clearInterval(iv);
     document.getElementById("loadA").style.display = "none";
     applyDeterministicTravas(data, indicators, quote, geometry);
-    data.phase2 = geometry.phase2; try { storePredictionSnapshot(geometry.phase2, { eventState: ev && ev.state, analysisVersion: AtlasCore.ENGINE_SCHEMA_VERSION, sector: fundamentals && fundamentals.setor }); } catch (e3) { console.warn('[ATLAS][SNAPSHOT]', e3 && e3.message); }
+    data.leverageSentence = fcov.integrityError ? null : AtlasCore.leverageSentence(geometry.fundamentalBasis); data.phase2 = geometry.phase2; try { storePredictionSnapshot(geometry.phase2, { eventState: ev && ev.state, analysisVersion: AtlasCore.ENGINE_SCHEMA_VERSION, sector: fundamentals && fundamentals.setor }); } catch (e3) { console.warn('[ATLAS][SNAPSHOT]', e3 && e3.message); }
     // Salva ultima analise para pre-preencher abertura de posicao
     window._ultimaAnalise = { data, quote, indicators, ticker, fundamentals, geometry };
     // Aviso fora do pregao
@@ -4130,7 +4165,7 @@ function renderResult(d, quote, indicators, geometry) {
   const _bloqueado = geo.integrityStatus === "ERRO_DE_INTEGRIDADE" || geo.integrityStatus === "DADOS_INSUFICIENTES";
   if (geo.integrityStatus !== "OK") console.warn("[ATLAS][INTEGRIDADE]", d.ticker, geo.integrityStatus, geo.integrityErrors);
   const sig0 = _bloqueado ? (geo.integrityStatus === "DADOS_INSUFICIENTES" ? "DADOS_INSUFICIENTES" : "ERRO_DE_INTEGRIDADE") : (d.sinal || "AGUARDA");
-  const sig = (geo.phase2 && geo.phase2.status === "OK" && !/^BUY/.test(geo.phase2.entryAction.action) && String(sig0).includes("COMPRA")) ? "AGUARDA" : sig0; // Fase 2: sinal legado so e REBAIXADO, nunca promovido
+  const sig = (geo.phase2 && geo.phase2.status === "OK" && geo.phase2.entryAction && !/^BUY/.test(geo.phase2.entryAction.action) && String(sig0).includes("COMPRA")) ? "AGUARDA" : sig0; // Fase 2: sinal legado so e REBAIXADO, nunca promovido
   const sigC = sig.includes("COMPRA") ? "var(--green)" : sig==="VENDA" ? "var(--red)" : "var(--yellow)";
   const hiColor = sigC;
   const consO = AtlasCore.consensusCount(d.sis, sig), cons = consO.agree;
@@ -4327,7 +4362,7 @@ function renderResult(d, quote, indicators, geometry) {
     ? '<button onclick="adicionarMonitor(\''+d.ticker+'\',\''+( d.preco||"")+'\')" style="width:100%;background:rgba(255,153,0,.08);border:1px solid rgba(255,153,0,.3);color:#ff9900;padding:10px;font-family:Rajdhani,sans-serif;font-size:12px;font-weight:700;letter-spacing:2px;cursor:pointer;margin-bottom:8px;">MONITORAR | AGUARDAR GATILHO</button>'
     : "";
 
-  return btnAbrirPos + btnMonitorar + funRealCard + qBadge + reversaoBanner + volumeSuspeitoBanner + hero + entryDecisionHtml(geo.phase2, geo.phase2Samples) + sis + trav + temp + indCard + tecFun + catRis + cen + prof + macro;
+  return btnAbrirPos + btnMonitorar + funRealCard + (d.leverageSentence ? '<div style="font-family:monospace;font-size:10px;color:var(--sub);margin:-4px 0 10px">'+d.leverageSentence+'</div>' : '') + qBadge + reversaoBanner + volumeSuspeitoBanner + hero + entryDecisionHtml(geo.phase2, geo.phase2Samples) + sis + trav + temp + indCard + tecFun + catRis + cen + prof + macro;
 }
 
 async function atualizarCotacoesCarteira() {
