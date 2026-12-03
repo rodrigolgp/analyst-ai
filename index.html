@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.6.0';
+  const ENGINE_SCHEMA_VERSION = '1.7.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -575,6 +575,53 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return out;
   }
 
+  // ---------- RISK LEDGER: cada riskFactorId e penalizado UMA vez, no dominio dono (MACRO | SECTOR | COMPANY) ----------
+  const RISK_FACTORS = {
+    SELIC_RATE: ['MACRO', /selic|copom|juros b[aá]sicos|taxa b[aá]sica/i], DI_CURVE: ['MACRO', /curva\s+di|\bdi\b futur|juros futuros/i], INFLATION: ['MACRO', /ipca|infla[cç]/i], GDP: ['MACRO', /\bpib\b/i], AGG_CREDIT: ['MACRO', /cr[eé]dito (?:agregado|ao consumidor|banc)|\bcr[eé]dito\b/i], FX_RATE: ['MACRO', /d[oó]lar|c[aâ]mbio/i],
+    USED_CAR_RESIDUAL_VALUE: ['SECTOR', /usados|seminovos|valor residual|deprecia[cç][aã]o d[ae] frota|deprecia[cç][aã]o/i], CHINESE_COMPETITION: ['SECTOR', /chines|byd|importad|montadoras? asi[aá]tic/i], NEW_VEHICLE_PRICES: ['SECTOR', /pre[cç]os? d[eo]s? ve[ií]culos novos|ve[ií]culos novos|desconto d[ae] montadora|montadoras?/i], RENTAL_DEMAND: ['SECTOR', /demanda por loca[cç][aã]o/i],
+    LEVERAGE: ['COMPANY', /alavancagem|d[ií]vida l[ií]quida\s*\/\s*ebitda/i], ROIC_SPREAD: ['COMPANY', /\broic\b/i], MARGIN_PRESSURE: ['COMPANY', /margens?\b/i], CASH_FLOW: ['COMPANY', /fluxo de caixa/i], GUIDANCE: ['COMPANY', /guidance|proje[cç][oõ]es? da companhia/i] };
+  function inferRiskFactorId(text, explicit) {
+    if (explicit && RISK_FACTORS[explicit]) return explicit;
+    const t = String(text || ''), order = ['USED_CAR_RESIDUAL_VALUE', 'CHINESE_COMPETITION', 'NEW_VEHICLE_PRICES', 'RENTAL_DEMAND', 'SELIC_RATE', 'DI_CURVE', 'INFLATION', 'GDP', 'FX_RATE', 'LEVERAGE', 'ROIC_SPREAD', 'GUIDANCE', 'CASH_FLOW', 'MARGIN_PRESSURE', 'AGG_CREDIT'];
+    for (let i = 0; i < order.length; i++) if (RISK_FACTORS[order[i]][1].test(t)) return order[i];
+    return null;
+  }
+  // events: normalizados (impact/relevance); macroItems: [{factor,value,direction,...}] do levantamento setorial/macro (dono do fator quando existe).
+  // Regra: entrada do ledger = 1 por riskFactorId. Peso da penalidade = maior relevancia entre as fontes, contada UMA vez. Fontes extras de NEWS
+  // so atualizam relevancia/confianca (relevanceUpdate/confidenceUpdate), com penaltyApplied=false.
+  function buildRiskLedger(events, macroItems) {
+    const entries = {}, order = [], notes = [];
+    const get = (id, domain) => { if (!entries[id]) { entries[id] = { riskFactorId: id, domain, owner: null, direction: null, relevance: null, penaltyWeight: 0, penaltyApplied: true, sources: [], newsConfirmations: 0, confidenceBoost: 0 }; order.push(id); } return entries[id]; };
+    (macroItems || []).forEach(m => { const id = inferRiskFactorId(m && m.factor); if (!id) return; const e = get(id, RISK_FACTORS[id][0]); e.sources.push({ kind: 'SECTOR_MACRO', ref: String(m.factor), direction: m.direction || null, penaltyWeight: 0 }); e.owner = RISK_FACTORS[id][0] === 'COMPANY' ? 'COMPANY' : RISK_FACTORS[id][0]; });
+    const evOut = (events || []).map((ev, i) => {
+      const id = inferRiskFactorId((ev.title || '') + ' ' + (ev.summary || ''), ev.riskFactorId) || ('EVENT_' + i), dom = RISK_FACTORS[id] ? RISK_FACTORS[id][0] : 'NEWS';
+      const e = get(id, dom), w = REL_WEIGHT[ev.relevance] || 0, sgn = ev.impact === 'POSITIVE' ? 1 : ev.impact === 'NEGATIVE' ? -1 : 0;
+      const hasMacro = e.sources.some(s => s.kind === 'SECTOR_MACRO'), dupOfOwner = hasMacro || e.sources.some(s => s.kind === 'NEWS');
+      if (!e.owner) e.owner = dom === 'NEWS' ? 'NEWS' : dom;
+      let applied = false;
+      if (w && ev.impact && (!e.sources.some(s => s.kind === 'NEWS') || w > e.penaltyWeight)) { // 1o evento com peso (ou o mais forte) carrega a penalidade unica
+        const prev = e.sources.find(s => s.kind === 'NEWS' && s.penaltyWeight > 0); if (prev) { prev.penaltyWeight = 0; prev.penaltyApplied = false; notes.push(id + ': penalidade movida para evento de maior peso'); }
+        e.penaltyWeight = w; e.direction = ev.impact; e.relevance = ev.relevance; applied = true;
+      }
+      if (e.sources.some(s => s.kind === 'NEWS')) { e.newsConfirmations++; e.confidenceBoost++; }
+      const newsPenalty = applied && !hasMacro; // fator ja do SECTOR/MACRO (dono): a noticia so atualiza relevancia/confianca; a penalidade e unica, contabilizada no dono
+      if (applied && hasMacro) { const ms = e.sources.find(s => s.kind === 'SECTOR_MACRO'); ms.penaltyWeight = w; ms.penaltyApplied = true; }
+      e.penaltyBookedIn = hasMacro ? e.domain + '_SCORE' : (e.domain === 'NEWS' ? 'NEWS_SCORE' : e.domain + '_SCORE_VIA_NEWS');
+      e.sources.push({ kind: 'NEWS', ref: ev.title, relevance: ev.relevance, impact: ev.impact, confidence: ev.confidence || null, penaltyWeight: newsPenalty ? w : 0, penaltyApplied: newsPenalty });
+      return Object.assign({}, ev, { riskFactorId: RISK_FACTORS[id] ? id : null, riskDomain: dom, penaltyApplied: newsPenalty, penaltyBookedIn: e.penaltyBookedIn, relevanceUpdate: !newsPenalty && dupOfOwner ? ev.relevance : null, confidenceUpdate: !newsPenalty && dupOfOwner ? (ev.confidence || 'CONFIRMED') : null, countedIn: id });
+    });
+    const list = order.map(id => entries[id]);
+    const eff = list.filter(e => e.penaltyWeight > 0).map(e => ({ riskFactorId: e.riskFactorId, impact: e.direction, relevance: e.relevance }));
+    return { entries: list, events: evOut, effectiveEvents: eff, notes, once: list.every(e => e.sources.filter(s => s.penaltyApplied === true).length <= 1) };
+  }
+  // recalcula o resumo do NOTICIAS a partir do ledger (cada fator penalizado uma vez) e anexa o ledger ao resultado
+  function applyRiskLedger(ev, macroItems) {
+    if (!ev || !Array.isArray(ev.events) || !ev.events.length) return ev;
+    const L = buildRiskLedger(ev.events, macroItems), ag = aggregateEvents(L.effectiveEvents);
+    ev.rawEventBias = ev.netEventBias; ev.events = L.events; ev.riskLedger = L; ev.netEventBias = ag.netEventBias; ev.impact = ag.impact; ev.netEventBiasLabel = ag.impact; ev.relevance = ag.relevance;
+    return ev;
+  }
+
   // voto deterministico do sistema NOTICIAS a partir do resultado normalizado (nunca SEM_CATALISADOR com gatilho acionado)
   function eventToSis(ev) {
     if (!ev || !ev.investigationRequired) return null;
@@ -604,6 +651,10 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
   // cobertura por GRUPOS do modelo (DY e ROA nao sao exigidos). COMPLETE >=80%, PARTIAL >=50%, senao INSUFFICIENT (limiares provisorios)
   // Com `fields` (metadata v1.3) tambem calcula cobertura PONDERADA pela verificacao: primario=1,0 / secundario nao verificado=0,4.
+  // COBERTURA QUE GOVERNA O SCORE: weightedCoveragePct (grupos ponderados pela verificacao de fonte). rawCoveragePct (grupos presentes / grupos do
+  // modelo) so informa: conta campo de baixo peso e dado nao verificado como cheio, portanto NUNCA libera o score sozinha.
+  // Sem metadata de campos (legado) nao ha cobertura ponderada: usa a bruta (status). Limiar PROVISORIO.
+  const WEIGHTED_COVERAGE_MIN = 35;
   function fundamentalCoverage(fun, model, fields) {
     const m = FUND_MODELS[model] || FUND_MODELS.DEFAULT, f = fun || {};
     const q = (k) => { if (!fields) return 1; if (fields[k]) return STATUS_WEIGHT[fields[k].status] || 0; for (const ck in LEGACY_ALIASES) if (LEGACY_ALIASES[ck].indexOf(k) >= 0 && fields[ck]) return STATUS_WEIGHT[fields[ck].status] || 0; return 0; };
@@ -612,7 +663,23 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const pct = Math.round(have.length / m.groups.length * 100), wpct = Math.round(wsum / m.groups.length * 100);
     const status = pct >= 80 ? 'COMPLETE' : pct >= 50 ? 'PARTIAL' : 'INSUFFICIENT';
     const dataQuality = !have.length ? 'NONE' : primaryGroups === have.length ? 'VERIFIED_PRIMARY' : primaryGroups === 0 ? 'SECONDARY_UNVERIFIED' : 'MIXED';
-    return { model, status, coveragePct: pct, weightedCoveragePct: wpct, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed: status !== 'INSUFFICIENT' && (!fields || wpct >= 35) };
+    const scoreAllowed = fields ? wpct >= WEIGHTED_COVERAGE_MIN : status !== 'INSUFFICIENT';
+    return { model, status, coveragePct: pct, rawCoveragePct: pct, weightedCoveragePct: wpct, governingCoverage: fields ? 'WEIGHTED' : 'RAW_LEGACY', weightedCoverageMin: WEIGHTED_COVERAGE_MIN, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed, fundamentalVote: scoreAllowed ? null : 'INSUFFICIENT_DATA' };
+  }
+  // Entrada do modulo FUNDAMENTOS em sis. Score nao calculado => voto INSUFFICIENT_DATA, s=null, UI 'N/A' (nunca 50, nunca AGUARDA por default).
+  function fundamentalSis(cov, score, llmFun) {
+    const f = llmFun || {};
+    if (!cov || !cov.scoreAllowed || num(score) === null) {
+      return { v: 'INSUFFICIENT_DATA', s: null, display: 'DADOS_INSUFICIENTES', ui: 'N/A', excludedFromConsensus: true,
+        r: 'Fundamentos INSUFICIENTES (cobertura ponderada ' + (cov ? cov.weightedCoveragePct : 'n/d') + '% < ' + WEIGHTED_COVERAGE_MIN + '%; bruta ' + (cov ? cov.rawCoveragePct : 'n/d') + '%, modelo ' + (cov ? cov.model : 'n/d') + ') - score nao calculado; modulo excluido do consenso. Ausentes/nao verificados: ' + ((cov && cov.groupsMissing) || []).join(', ') };
+    }
+    return Object.assign({}, f, { s: num(score), excludedFromConsensus: false, display: null, ui: String(num(score)) });
+  }
+  // consenso: modulos INSUFFICIENT_DATA ficam FORA do denominador (regra explicita de dado ausente), e sao listados.
+  function consensusCount(sis, sig) {
+    const ks = Object.keys(sis || {}), excl = ks.filter(k => sis[k] && (sis[k].v === 'INSUFFICIENT_DATA' || sis[k].excludedFromConsensus)), valid = ks.filter(k => excl.indexOf(k) < 0);
+    const agree = valid.filter(k => sis[k] && sis[k].v === sig).length;
+    return { agree, valid: valid.length, excluded: excl, text: agree + '/' + valid.length + (excl.length ? ' (' + excl.length + ' modulo sem dados: ' + excl.join(', ') + ')' : '') };
   }
   // score fundamental so existe com cobertura suficiente; ausencia NUNCA vira 50
   function fundamentalScoreOrNull(fun, model, scorer) {
@@ -633,6 +700,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 
   // ---------- fundamentos v1.3: metadata por campo, fonte primaria, identidades ----------
   const PRIMARY_TYPES = ['CVM', 'RI', 'B3'];
+  // prioridade da fonte (menor = vence): CVM/RI > B3 > fonte secundaria > consenso > web generica/API. Vale para valor E proveniencia.
+  const SOURCE_RANK = { CVM: 1, RI: 1, DERIVED: 1, B3: 2, WEB_SECONDARY: 3, API: 3, CONSENSUS: 4, WEB_GENERIC: 5, UNKNOWN: 5 };
+  const srcRank = (f) => (f && SOURCE_RANK[f.sourceType] !== undefined) ? SOURCE_RANK[f.sourceType] : 5;
   const STATUS_WEIGHT = { VERIFIED_PRIMARY: 1, DERIVED_FROM_PRIMARY: 1, SECONDARY_UNVERIFIED: 0.4, DERIVED_UNVERIFIED: 0.4 };
   const LEGACY_ALIASES = { revenue: ['receita_liquida'], netIncome: ['lucro_liquido'], marginNetConsolidated: ['margem_liquida'], marginEbitdaConsolidated: ['margem_ebitda'], netDebt: ['divida_liquida'], netDebtEbitda: ['divida_liquida_ebitda'],
     revenueGrowthYoy: ['crescimento_receita_yoy'], freeCashFlow: ['fluxo_caixa'], evEbitda: ['ev_ebitda'], pe: ['pl'], pb: ['pvp'], debtToEquity: ['divida_pl'], revenueGrowth: ['crescimento_receita'], dividendYield: ['dy'] };
@@ -654,7 +724,10 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (/(^|\.)cvm\.gov\.br$/.test(h)) return 'CVM';
     if (/(^|\.)b3\.com\.br$/.test(h)) return 'B3';
     if (/^(www\.)?(ri|ir|investidores|investor|investors)\./.test(h) || /(^|\.)mziq\.com$/.test(h)) return 'RI';
-    return 'WEB_SECONDARY';
+    if (/\/(?:ri|investidores|relacoes-com-investidores|relacao-com-investidores|investor-relations|central-de-resultados)(?:[\/?#.-]|$)/.test(String(url).toLowerCase().replace(/^https?:\/\/[^\/]+/, ''))) return /(^|\.)(?:ri|ir)\./.test(h) || h.split('.').length >= 2 ? 'RI' : 'WEB_SECONDARY'; // pagina de RI no dominio da companhia (ex.: movida.com.br/ri/...)
+    if (/consenso|consensus|estimat|forecast|projec/i.test(String(url))) return 'CONSENSUS';
+    if (/(^|\.)(?:fundamentus\.com\.br|statusinvest\.com\.br|investidor10\.com\.br|investing\.com|tradingview\.com|finance\.yahoo\.com|brapi\.dev|infomoney\.com\.br|suno\.com\.br|valor\.globo\.com|maisretorno\.com|oplab\.com\.br)$/.test(h)) return 'WEB_SECONDARY';
+    return 'WEB_GENERIC';
   }
   // um fundamento com metadata. VERIFIED_PRIMARY exige fonte primaria + origem (source) + periodo.
   function fundField(value, o) {
@@ -673,12 +746,12 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const src = Object.assign({}, f); Object.keys(PUBLIC_FIELD_NAMES).forEach(pk => { if (src[pk] && !src[PUBLIC_FIELD_NAMES[pk]]) src[PUBLIC_FIELD_NAMES[pk]] = src[pk]; });
     Object.keys(FUND_CANON).forEach(k => {
       const x = src[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url), m = FUND_META[k] || [null, 'CONSOLIDATED', null];
-      const fld = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_SECONDARY' : st, denominator: x.denominator || m[2], metric: m[0], segment: m[1] });
+      const fld = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_GENERIC' : st, denominator: x.denominator || m[2], metric: m[0], segment: m[1] });
       if (x.segment && String(x.segment).toUpperCase() !== m[1]) { fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; fld.claimedSegment = String(x.segment).toUpperCase(); } // ex.: valor do RAC informado como consolidado
       out[k] = fld;
     });
     if (f.rentalEbitdaMargin && num(f.rentalEbitdaMargin.value) !== null) { // nome ambiguo (RAC? GTF? total?): guardado SEM uso, nunca promovido
-      const x = f.rentalEbitdaMargin, fld = fundField(x.value, { unit: '%', period: x.period, source: x.source_url, sourceType: classifySourceType(x.source_url) === 'UNKNOWN' ? 'WEB_SECONDARY' : classifySourceType(x.source_url), metric: 'EBITDA_MARGIN', segment: 'UNSPECIFIED' });
+      const x = f.rentalEbitdaMargin, fld = fundField(x.value, { unit: '%', period: x.period, source: x.source_url, sourceType: classifySourceType(x.source_url) === 'UNKNOWN' ? 'WEB_GENERIC' : classifySourceType(x.source_url), metric: 'EBITDA_MARGIN', segment: 'UNSPECIFIED' });
       fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; out.marginEbitdaSegmentUnspecified = fld;
     }
     return out;
@@ -694,12 +767,13 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       all.filter(f => f.status === 'SEGMENT_AMBIGUOUS').forEach(f => errors.push({ code: 'SEGMENT_AMBIGUOUS', field: k, claimedSegment: f.claimedSegment || f.segment, expectedSegment: (FUND_META[k] || [])[1] || null, value: f.value, detail: 'segmento incerto/divergente: valor NAO usado' }));
       const cands = all.filter(f => f.status !== 'SEGMENT_AMBIGUOUS');
       if (!cands.length) return;
-      const prim = cands.filter(f => f.status === 'VERIFIED_PRIMARY');
+      const byRank = cands.slice().sort((a, b) => srcRank(a) - srcRank(b));
+      const prim = byRank.filter(f => f.status === 'VERIFIED_PRIMARY');
       if (prim.length) {
-        const ch = prim[0]; out[k] = ch;
+        const ch = Object.assign({}, prim[0], { winningSource: prim[0].sourceType, supersededSources: cands.filter(o => o !== prim[0]).map(o => ({ sourceType: o.sourceType, value: o.value })) }); out[k] = ch;
         cands.forEach(o => { if (o !== ch && !fundClose(ch.value, o.value)) conflicts.push({ field: k, primaryValue: ch.value, primarySource: ch.sourceType, primaryPeriod: ch.period, rejectedValue: o.value, rejectedSource: o.sourceType, rejectedSourceDetail: o.source, rejectedPeriod: o.period, rejectedDenominator: o.denominator, primarySourceDetail: ch.source, primaryDenominator: ch.denominator, resolution: o.status === 'VERIFIED_PRIMARY' ? 'PRIMARY_VS_PRIMARY_FIRST_KEPT' : 'PRIMARY_SOURCE_WINS' }); });
       } else {
-        const first = cands[0];
+        const first = byRank[0];
         if (cands.some(o => !fundClose(first.value, o.value))) {
           conflicts.push({ field: k, values: cands.map(o => ({ value: o.value, source: o.sourceType })), resolution: 'SECONDARY_CONFLICT_EXCLUDED' });
           out[k] = Object.assign({}, first, { value: null, status: 'CONFLICT' });
@@ -753,11 +827,15 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     else text = 'geografia operacional não verificada; não afirmar operações globais nem receitas em múltiplas moedas.';
     return { operationalGeography: og, foreignCurrencyDebtExposure: debt, foreignRevenueExposure: fr, foreignRevenuePct: fr === 'EVIDENCED' ? fp : null, text };
   }
-  const MACRO_MODELS = { LOCADORA: ['Selic', 'curva DI', 'custo da divida', 'preco de veiculos novos', 'preco de veiculos usados', 'depreciacao da frota', 'credito', 'demanda por locacao', 'valor residual dos seminovos'] };
+  // MACRO (economia), SETOR (mercado de veiculos) e EMPRESA (balanco/guidance) sao dominios DISTINTOS: cada fator tem UM dono (ver RISK_FACTORS).
+  const MACRO_BY_MODEL = { LOCADORA: { macro: ['Selic', 'curva DI', 'custo da divida', 'credito', 'inflacao', 'PIB'], sector: ['preco de veiculos novos', 'preco de veiculos usados', 'depreciacao da frota', 'valor residual dos seminovos', 'concorrencia chinesa', 'demanda por locacao'], company: ['alavancagem', 'ROIC', 'margens', 'fluxo de caixa', 'guidance'] } };
+  const MACRO_MODELS = { LOCADORA: MACRO_BY_MODEL.LOCADORA.macro.concat(MACRO_BY_MODEL.LOCADORA.sector) };
   function macroPlan(model, geo) {
     const pr = MACRO_MODELS[model] || null, dollar = !!(geo && geo.foreignCurrencyDebtExposure === true);
     const dollarRule = dollar ? 'DOLAR: relevante SOMENTE pela exposicao financeira comprovada (divida em moeda estrangeira), nao por operacao global.' : 'DOLAR: sem exposicao financeira em moeda estrangeira comprovada; nao tratar o cambio como fator central e nao alegar operacao global.';
-    return { model, priorities: pr, dollarRelevant: dollar, dollarRule, text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. ' + dollarRule : '' };
+    const dm = MACRO_BY_MODEL[model] || null;
+    return { model, priorities: pr, macroFactors: dm ? dm.macro : [], sectorFactors: dm ? dm.sector : [], companyFactors: dm ? dm.company : [], dollarRelevant: dollar, dollarRule,
+      text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. MACRO=' + dm.macro.join(', ') + ' | SETOR=' + dm.sector.join(', ') + ' | EMPRESA(vem dos FUNDAMENTOS, nao da macro)=' + dm.company.join(', ') + '. Um mesmo fator de risco e contado UMA vez (RISK_LEDGER). ' + dollarRule : '' };
   }
 
   // ---------- confluencia: rotulo de FORCA (nao e recomendacao operacional) ----------
@@ -1145,7 +1223,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -3234,19 +3312,22 @@ async function analyze(tickerOverride) {
     geometry.fundamentalsOfficial = Object.assign({}, ...Object.keys(fres.fields).filter(k => fres.fields[k].value !== null && fres.fields[k].status !== "CONFLICT" && fres.fields[k].status !== "INTEGRITY_ERROR").map(k => ({ [k]: fres.fields[k].value })));
     const macro = AtlasCore.macroPlan(fmodel, geography);
     const macroItems = macro.priorities ? await sectorMacro(macro) : [];
+    AtlasCore.applyRiskLedger(ev, macroItems); // cada riskFactorId penalizado UMA vez (MACRO/SETOR/EMPRESA); noticia duplicada so atualiza relevancia/confianca
     if (fres.errors.length || fres.conflicts.length) console.warn("[ATLAS][FUNDAMENTOS]", ticker, { errors: fres.errors, conflicts: fres.conflicts });
     const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | NET_EVENT_BIAS="+(ev.netEventBiasLabel||ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
+    const ledgerBlock = (ev.riskLedger && ev.riskLedger.entries.length) ? "\n--- RISK_LEDGER (oficial; cada fator penalizado UMA vez) ---\n"+ev.riskLedger.entries.map(e=>"- "+e.riskFactorId+" | dominio="+e.domain+" | contabilizado em "+(e.penaltyBookedIn||"n/d")+" | peso "+e.penaltyWeight+" | confirmacoes de noticia "+e.newsConfirmations).join("\n")+"\nPROIBIDO penalizar de novo, em MACRO/NOTICIAS/FUNDAMENTOS, um fator ja listado aqui; noticia repetida so aumenta confianca/relevancia.\n" : "";
     const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
     const geoBlock = "\nGEOGRAFIA (oficial): operationalGeography="+geography.operationalGeography+" | foreignCurrencyDebtExposure="+geography.foreignCurrencyDebtExposure+" | foreignRevenueExposure="+geography.foreignRevenueExposure+"\n-> "+geography.text+" PROIBIDO dizer operacoes globais/receitas em multiplas moedas sem foreignRevenueExposure=EVIDENCED.\n";
     const extraFun = "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
-    const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + extra, geometry, ticker);
+    const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + ledgerBlock + extra, geometry, ticker);
     AtlasCore.applyEventToSis(data, ev);
     data.fun = AtlasCore.fundamentalsDisplay(fres.fields); // card de fundamentos 100% dos campos validados (o LLM nao preenche numeros)
     // card TECNICO: volume e MACD vem do nucleo (o LLM escrevia 'ABAIXO'/'Signal acima do MACD' direto no card)
     data.tec = Object.assign({}, data.tec, { volume: geometry.volume.usable ? geometry.volume.label+" ("+geometry.volume.ratio.toFixed(2)+"x media)" : geometry.volume.info, macd: geometry.macdText });
     data.fundamentalCoverage = fcov; data.fundamentalScore = fscore.score; data.fundamentalFields = fres.fields; data.fundamentalIntegrity = { errors: fres.errors, conflicts: fres.conflicts }; data.geography = geography; data.macroItems = macroItems;
-    if (!fcov.scoreAllowed) { data.sis = data.sis || {}; data.sis.fun = Object.assign({}, data.sis.fun, { v: "AGUARDA", r: "Fundamentos INSUFICIENTES (cobertura "+fcov.coveragePct+"%, ponderada "+fcov.weightedCoveragePct+"%, modelo "+fcov.model+") - score nao calculado. Ausentes: "+fcov.groupsMissing.join(", ") }); }
-    else if (data.sis && data.sis.fun) { data.sis.fun.r = (data.sis.fun.r||"") + " | Fonte: "+fcov.dataQuality+" | score "+fscore.score+(fres.errors.length?" | "+fres.errors.length+" FUNDAMENTAL_INTEGRITY_ERROR (valores descartados)":""); }
+    data.sis = data.sis || {}; // regra: score nao calculado => INSUFFICIENT_DATA / s=null / UI N/A, fora do consenso (nunca AGUARDA/50 por default)
+    data.sis.fun = AtlasCore.fundamentalSis(fcov, fscore.score, data.sis.fun);
+    if (fcov.scoreAllowed && data.sis.fun) { data.sis.fun.r = (data.sis.fun.r||"") + " | Fonte: "+fcov.dataQuality+" | score "+fscore.score+(fres.errors.length?" | "+fres.errors.length+" FUNDAMENTAL_INTEGRITY_ERROR (valores descartados)":""); }
     historyArr = [ticker, ...historyArr.filter(x=>x!==ticker)].slice(0,8);
     localStorage.setItem("ai_history", JSON.stringify(historyArr));
     renderHistory();
@@ -3395,7 +3476,7 @@ function renderResult(d, quote, indicators, geometry) {
   const sig = _bloqueado ? (geo.integrityStatus === "DADOS_INSUFICIENTES" ? "DADOS_INSUFICIENTES" : "ERRO_DE_INTEGRIDADE") : (d.sinal || "AGUARDA");
   const sigC = sig.includes("COMPRA") ? "var(--green)" : sig==="VENDA" ? "var(--red)" : "var(--yellow)";
   const hiColor = sigC;
-  const cons = d.sis ? Object.values(d.sis).filter(s=>s.v===sig).length : 0;
+  const consO = AtlasCore.consensusCount(d.sis, sig), cons = consO.agree;
   const travOk = d.trav ? Object.values(d.trav).filter(Boolean).length : 0;
   const SIS = {tec:"TECNICO",pa:"PRICE ACTION",fun:"FUNDAMENTOS",mac:"MACRO",not:"NOTICIAS"};
   const TRAV = {rr:"R/R",vol:"VOLUME",rsi:"RSI",idx:"INDICE",evt:"EVENTO",conc:"CONCENTR",atr:"VOLATIL"};
@@ -3443,7 +3524,7 @@ function renderResult(d, quote, indicators, geometry) {
     +'<div style="font-family:Rajdhani,sans-serif;font-size:30px;font-weight:700;letter-spacing:2px">'+d.ticker+'</div>'
     +'<div style="font-size:12px;color:var(--sub);margin-bottom:14px">'+(d.nome||"")+" - "+(d.setor||"")+" - "+(d.mercado||"")+'</div>'
     +'<div style="display:inline-flex;align-items:center;gap:10px;padding:10px 18px;font-family:Rajdhani,sans-serif;font-size:22px;font-weight:700;letter-spacing:3px;color:'+sigC+';background:'+sigC+'22;border:1px solid '+sigC+'55">'+sig+'</div>'
-    +'<div style="margin-top:10px;font-family:monospace;font-size:9px;color:var(--dim)">CONSENSO '+cons+'/5 | '+travOk+'/7 TRAVAS OK</div>'
+    +'<div style="margin-top:10px;font-family:monospace;font-size:9px;color:var(--dim)">CONSENSO '+consO.text+' | '+travOk+'/7 TRAVAS OK</div>'
     +(d.variacao_hoje?'<div style="margin-top:6px;font-family:monospace;font-size:9px;color:'+(String(d.variacao_hoje).startsWith("-")?"var(--red)":"var(--green)")+'">HOJE: '+d.variacao_hoje+(Math.abs(parseFloat(d.variacao_hoje))>15?' ⚠ DADO SUSPEITO':'')+'</div>':"")
     +'</div>'
     +'<div style="background:var(--card);border:1px solid var(--hi);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:18px;">'
@@ -3475,10 +3556,10 @@ function renderResult(d, quote, indicators, geometry) {
 
   const sis = sec("5 SISTEMAS DE CONFIRMACAO")
     +'<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-bottom:10px;">'
-    +(d.sis?Object.entries(d.sis).map(([k,s])=>{const vc=s.v==="COMPRA"||s.v==="COMPRA FORTE"?"var(--green)":s.v==="VENDA"?"var(--red)":"var(--yellow)";return '<div style="background:var(--card);border:1px solid var(--border);border-bottom:2px solid '+vc+';padding:12px 8px;text-align:center;">'
+    +(d.sis?Object.entries(d.sis).map(([k,s])=>{const noData=s.v==="INSUFFICIENT_DATA"; const vc=noData?"var(--dim)":s.v==="COMPRA"||s.v==="COMPRA FORTE"?"var(--green)":s.v==="VENDA"?"var(--red)":"var(--yellow)";return '<div style="background:var(--card);border:1px solid var(--border);border-bottom:2px solid '+vc+';padding:12px 8px;text-align:center;">'
       +'<div style="font-family:monospace;font-size:8px;color:var(--dim);margin-bottom:5px">'+(SIS[k]||k)+'</div>'
-      +'<div style="font-family:Rajdhani,sans-serif;font-size:11px;font-weight:700;color:'+vc+';margin-bottom:3px">'+s.v+'</div>'
-      +'<div style="font-family:Rajdhani,sans-serif;font-size:20px;font-weight:700;color:'+(s.s>=75?"var(--green)":s.s>=60?"#88ff44":s.s>=40?"var(--yellow)":"var(--red)")+'">'+s.s+'</div>'
+      +'<div style="font-family:Rajdhani,sans-serif;font-size:11px;font-weight:700;color:'+vc+';margin-bottom:3px">'+(noData?(s.display||"DADOS_INSUFICIENTES"):s.v)+'</div>'
+      +'<div style="font-family:Rajdhani,sans-serif;font-size:20px;font-weight:700;color:'+(s.s==null?"var(--dim)":s.s>=75?"var(--green)":s.s>=60?"#88ff44":s.s>=40?"var(--yellow)":"var(--red)")+'">'+(s.s==null?"N/A":s.s)+'</div>'
       +'<div style="font-size:9px;color:var(--sub);margin-top:5px;line-height:1.4">'+String(s.r||"")+'</div></div>';}).join(""):"")
     +'</div>';
 
@@ -6029,6 +6110,17 @@ async function fundamentalFallback(ticker, setor) {
       const prim = Object.values(sets[sets.length-1]).filter(f => f.verified).length;
       if (p === p1 && prim >= 5) break; // primarias suficientes: nao busca secundarias
     } catch(e) { console.warn("[ATLAS][FUND] fallback falhou:", e.message); }
+  }
+  // PRIMARY SOURCE TAMBEM NA PROVENIENCIA: se metricas-chave ficaram sem fonte primaria verificada, busca novamente SO em RI/CVM/B3 para elas.
+  if (any) {
+    try {
+      const KEY = ["revenue","ebitda","ebit","netIncome","roe","roic","netDebtEbitda"], res0 = AtlasCore.resolveFundamentals(sets).fields;
+      const need = KEY.filter(k => !res0[k] || res0[k].status !== "VERIFIED_PRIMARY");
+      if (need.length) {
+        const p3 = "Use a ferramenta de busca web. Empresa B3: "+ticker+". SOMENTE fontes PRIMARIAS (site de RI da companhia, release do ULTIMO trimestre, ITR/DFP na CVM ou B3). Retorne APENAS estes campos, com a URL primaria e o periodo: "+need.join(", ")+"."+common;
+        const j3 = await callClaudeWebJson(p3); sets.push(AtlasCore.fundFromWeb(j3));
+      }
+    } catch(e) { console.warn("[ATLAS][FUND] retry primario falhou:", e.message); }
   }
   return any ? { sets, geography } : null;
 }
