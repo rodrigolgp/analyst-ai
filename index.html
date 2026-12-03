@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.7.0';
+  const ENGINE_SCHEMA_VERSION = '1.8.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -496,13 +496,34 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return { status: 'AVAILABLE', rvol: cum / avg, sessions: vals.length };
   }
   // volume e CONFIRMACAO, nunca veto. Durante o pregao sem RVOL normalizado nao se classifica.
+  // UNIDADES DE VOLUME: SHARES (acoes) | LOTS (lotes de lotSize acoes; B3 padrao 100) | BRL (financeiro). Numerador e denominador SEMPRE na mesma unidade;
+  // LOTS e convertido explicitamente para SHARES; BRL x acoes nao e comparavel (VOLUME_INTEGRITY_ERROR). A razao e SEMPRE hoje/media calculada aqui
+  // (nunca a razao do indicador, que usa o ultimo candle historico como numerador - outra serie).
+  const VOLUME_UNITS = ['SHARES', 'LOTS', 'BRL'];
+  function volumeMetrics(o) {
+    o = o || {}; const lot = num(o.lotSize) > 0 ? num(o.lotSize) : 100, tu = VOLUME_UNITS.indexOf(o.todayUnit) >= 0 ? o.todayUnit : 'SHARES', au = VOLUME_UNITS.indexOf(o.avgUnit) >= 0 ? o.avgUnit : 'SHARES';
+    const conv = (v, u) => { const x = num(v); if (x === null || x < 0) return null; return u === 'LOTS' ? x * lot : x; };
+    const today = conv(o.today, tu), avg = conv(o.avg, au), indRatio = num(o.indicatorRatio);
+    const out = { unit: (tu === 'BRL' && au === 'BRL') ? 'BRL' : 'SHARES', todayUnit: tu, avgUnit: au, lotSize: lot, todayShares: today, avgShares: avg, ratio: null, ratioSource: null, indicatorRatio: indRatio, error: null, reason: null, scaleSuspect: false };
+    if ((tu === 'BRL') !== (au === 'BRL')) { out.error = 'VOLUME_INTEGRITY_ERROR'; out.reason = 'unidades incompativeis (' + tu + ' x ' + au + '): numerador e denominador precisam da mesma unidade'; return out; }
+    if (today !== null && avg !== null && avg > 0) {
+      out.ratio = today / avg; out.ratioSource = 'TODAY_OVER_AVG';
+      const bad = out.ratio < 0.02 || out.ratio > 20; out.scaleSuspect = bad && ((out.ratio * lot >= 0.3 && out.ratio * lot <= 5) || (out.ratio / lot >= 0.3 && out.ratio / lot <= 5));
+      if (!o.intraday && bad) { out.error = 'VOLUME_INTEGRITY_ERROR'; out.reason = 'razao ' + out.ratio.toFixed(4) + 'x incompativel para um dia completo' + (out.scaleSuspect ? ' (provavel confusao de unidade/lote)' : ''); out.ratio = null; }
+    } else if (indRatio !== null) { out.ratio = indRatio; out.ratioSource = 'INDICATOR_LEGACY'; }
+    return out;
+  }
+  const fmtShares = (v) => { const x = num(v); return x === null ? null : (x >= 1e6 ? (x / 1e6).toFixed(2).replace('.', ',') + 'M' : x >= 1e3 ? (x / 1e3).toFixed(1).replace('.', ',') + 'K' : String(Math.round(x))); };
+  const fmtRatio = (r) => (r < 0.1 ? r.toFixed(4) : r.toFixed(2)).replace('.', ',');
   function classifyVolume(ratio, ctx) {
+    if (ctx && ctx.integrity && ctx.integrity.error) return { cls: 'VOLUME_INTEGRITY_ERROR', label: 'VOLUME_INTEGRITY_ERROR', ratio: null, rawRatio: null, usable: false, role: 'CONFIRMACAO', volumeScoreContribution: null, volumeGate: 'UNAVAILABLE', error: 'VOLUME_INTEGRITY_ERROR', info: 'Volume nao utilizado (VOLUME_INTEGRITY_ERROR): ' + ctx.integrity.reason + '.' };
     const intraday = !!(ctx && ctx.intraday), norm = ctx && ctx.normalizedRvol !== undefined && ctx.normalizedRvol !== null ? num(ctx.normalizedRvol) : null;
     if (intraday && norm === null) {
       const raw = num(ratio), vt = num(ctx && ctx.volumeToday);
-      const fv = vt === null ? null : (vt >= 1e6 ? (vt / 1e6).toFixed(2).replace('.', ',') + 'M' : vt >= 1e3 ? (vt / 1e3).toFixed(1).replace('.', ',') + 'K' : String(Math.round(vt)));
-      return { cls: 'INTRADAY_UNNORMALIZED', label: 'INTRADAY_UNNORMALIZED', ratio: null, rawRatio: raw, usable: false, role: 'CONFIRMACAO', volumeScoreContribution: null, volumeGate: 'UNAVAILABLE',
-        info: raw === null ? 'Volume intraday sem normalizacao por horario; nao utilizado para classificacao.' : (fv ? 'Volume acumulado: ' + fv + '; equivalente a ' : 'Volume acumulado equivalente a ') + raw.toFixed(2).replace('.', ',') + 'x do volume medio diario completo. Comparacao nao ajustada pelo horario e, portanto, nao utilizada para classificacao.' };
+      const fv = fmtShares(vt);
+      const av = ctx && ctx.integrity ? fmtShares(ctx.integrity.avgShares) : null;
+      return { cls: 'INTRADAY_UNNORMALIZED', label: 'INTRADAY_UNNORMALIZED', ratio: null, rawRatio: raw, usable: false, role: 'CONFIRMACAO', volumeScoreContribution: null, volumeGate: 'UNAVAILABLE', volumeUnit: ctx && ctx.integrity ? ctx.integrity.unit : 'SHARES', todayShares: vt, avgShares: ctx && ctx.integrity ? ctx.integrity.avgShares : null, detail: av && fv ? 'volume acumulado ' + fv + ' / media diaria 20d ' + av + ' (mesma unidade: acoes)' : null,
+        info: raw === null ? 'Volume intraday sem normalizacao por horario; nao utilizado para classificacao.' : (fv ? 'Volume acumulado: ' + fv + '; equivalente a ' : 'Volume acumulado equivalente a ') + fmtRatio(raw) + 'x do volume medio diario completo. Comparacao nao ajustada pelo horario e, portanto, nao utilizada para classificacao.' };
     }
     const r = intraday ? norm : num(ratio);
     if (r === null) return { cls: 'INDISPONIVEL', label: 'VOLUME INDISPONIVEL', ratio: null, usable: false, role: 'CONFIRMACAO', volumeScoreContribution: null, volumeGate: 'UNAVAILABLE' };
@@ -575,6 +596,63 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return out;
   }
 
+  // ---------- MEMORIA DE EVENTOS (activeEvents ledger) ----------
+  // O gatilho (|ret1d|>=4% ou |ret2d|>=7%) serve para DESCOBRIR eventos. Descoberto, o evento entra no ledger e permanece ativo pela janela de persistencia
+  // (em PREGOES, dia do evento = 1o): CRITICAL 3, HIGH 2, MEDIUM 1, LOW 1. Evento de 01/12 CRITICAL => ativo em 01, 02 e 03/12. Feriados B3 NAO modelados (so seg-sex).
+  const PERSISTENCE_SESSIONS = { CRITICAL: 3, HIGH: 2, MEDIUM: 1, LOW: 1 };
+  const eventPersistenceWindow = (rel) => PERSISTENCE_SESSIONS[rel] || 1;
+  const isoMs = (iso) => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(iso || '')); return m ? Date.UTC(+m[1], +m[2] - 1, +m[3]) : null; };
+  const msIso = (ms) => new Date(ms).toISOString().slice(0, 10), DAY = 86400000, isTD = (ms) => { const w = new Date(ms).getUTCDay(); return w >= 1 && w <= 5; };
+  const rollTD = (ms) => { while (!isTD(ms)) ms += DAY; return ms; };
+  function eventValidUntil(date, relevance) {
+    let ms = isoMs(date); if (ms === null) return null; ms = rollTD(ms); let left = eventPersistenceWindow(relevance) - 1;
+    while (left > 0) { ms += DAY; if (isTD(ms)) left--; } return msIso(ms);
+  }
+  function eventAgeSessions(date, todayISO) { // 0 no dia do evento; conta pregoes decorridos
+    let a = isoMs(date), b = isoMs(todayISO); if (a === null || b === null) return null; a = rollTD(a); if (b < a) return -1; let n = 0;
+    while (a < b) { a += DAY; if (isTD(a)) n++; } return n;
+  }
+  function eventDecay(date, relevance, todayISO) { const age = eventAgeSessions(date, todayISO), w = eventPersistenceWindow(relevance); if (age === null || age < 0) return null; return Math.max(0, Math.min(1, +((w - age) / w).toFixed(3))); }
+  function isEventActive(e, todayISO) {
+    if (!e || e.invalidated) return false; const until = e.eventValidUntil || eventValidUntil(e.date, e.relevance), t = isoMs(todayISO), u = isoMs(until), age = eventAgeSessions(e.date, todayISO);
+    return until !== null && t !== null && age !== null && age >= 0 && t <= u;
+  }
+  const eventId = (ticker, e) => String(ticker || '').toUpperCase() + '|' + String((e && e.title) || '').toLowerCase().replace(/\s+/g, ' ').trim() + '|' + String((e && e.date) || '').slice(0, 10);
+  // store: { TICKER: [evento...] } (puro: devolve novo store). Adiciona/atualiza eventos novos, aplica invalidacao, descarta expirados.
+  function updateActiveEvents(store, ticker, newEvents, todayISO) {
+    const T = String(ticker || '').toUpperCase(), out = {}; Object.keys(store || {}).forEach(k => { out[k] = (store[k] || []).slice(); });
+    let list = out[T] || [];
+    (newEvents || []).forEach(e => {
+      if (!e || !e.title || !e.date || !e.relevance) return; const id = eventId(T, e), i = list.findIndex(x => x.id === id);
+      const rec = Object.assign({}, e, { id, ticker: T, detectedAt: i >= 0 ? list[i].detectedAt : todayISO, eventValidUntil: eventValidUntil(e.date, e.relevance), persistenceSessions: eventPersistenceWindow(e.relevance), invalidated: false });
+      if (i >= 0) list[i] = Object.assign({}, list[i], rec, { invalidated: list[i].invalidated && !e.reaffirmed }); else list.push(rec);
+      if (e.invalidates) list = list.map(x => (x.id !== id && String(x.title).toLowerCase().indexOf(String(e.invalidates).toLowerCase()) >= 0) ? Object.assign({}, x, { invalidated: true, invalidatedBy: e.title }) : x);
+    });
+    out[T] = list.filter(e => { const u = isoMs(e.eventValidUntil), t = isoMs(todayISO); return u !== null && t !== null && t <= u + 7 * DAY; }); // guarda 1 semana extra so para auditoria
+    return out;
+  }
+  function activeEventsFor(store, ticker, todayISO) {
+    return ((store || {})[String(ticker || '').toUpperCase()] || []).filter(e => isEventActive(e, todayISO)).map(e => Object.assign({}, e, { ageSessions: eventAgeSessions(e.date, todayISO), eventDecay: eventDecay(e.date, e.relevance, todayISO), persisted: e.detectedAt !== todayISO || eventAgeSessions(e.date, todayISO) > 0 }));
+  }
+  // une o resultado da investigacao do dia com os eventos ativos (memoria). Com evento ativo NUNCA e SEM_CATALISADOR, mesmo sem gatilho hoje.
+  function composeEventResult(ev, active, trig) {
+    const base = ev || normalizeEventResult(null, trig); if (!active || !active.length) return base;
+    // eventos descobertos HOJE pela investigacao sempre entram no resultado do dia (mesmo que a janela do evento ja tenha vencido); depois so permanecem se ativos
+    const seen = {}, key = (e) => String(e.title || '').toLowerCase() + '|' + String(e.date || '');
+    const merged = active.map(e => { seen[key(e)] = 1; return e; });
+    (base.events || []).forEach(e => { if (!seen[key(e)]) { seen[key(e)] = 1; merged.push(Object.assign({}, e, { persisted: false, ageSessions: eventAgeSessions(e.date, null), eventDecay: null, eventValidUntil: eventValidUntil(e.date, e.relevance) })); } });
+    active = merged;
+    const out = Object.assign({}, base, { investigationRequired: true, state: 'EVENT_FOUND', events: active, searchesRun: base.searchesRun || 0, reasons: (trig && trig.triggered && trig.reasons.length) ? trig.reasons : ['evento material ativo na janela de persistencia (gatilho de hoje nao acionado)'], notes: (base.notes ? base.notes + '; ' : '') + active.length + ' evento(s) ativo(s) por persistencia' });
+    const ag = aggregateEvents(active); out.impact = ag.impact; out.relevance = ag.relevance; out.netEventBias = ag.netEventBias; out.netEventBiasLabel = ag.impact;
+    out.persistence = { activeCount: active.length, fromMemory: active.filter(e => e.persisted).length, newToday: active.filter(e => !e.persisted).length };
+    return out;
+  }
+  // diagnostico de proveniencia: todos os candidatos por campo (valor, host, tipo, status) e o vencedor
+  function provenanceLog(sets) {
+    const log = {}; (sets || []).forEach(s => Object.keys(s || {}).forEach(k => { const f = s[k]; if (!f || f.value === null || f.value === undefined) return;
+      let host = null; try { host = String(f.source || '').toLowerCase().match(/^https?:\/\/([^\/?#:]+)/)[1]; } catch (e) { host = f.source || null; }
+      (log[k] = log[k] || []).push({ value: f.value, sourceType: f.sourceType, host, period: f.period, status: f.status }); })); return log;
+  }
   // ---------- RISK LEDGER: cada riskFactorId e penalizado UMA vez, no dominio dono (MACRO | SECTOR | COMPANY) ----------
   const RISK_FACTORS = {
     SELIC_RATE: ['MACRO', /selic|copom|juros b[aá]sicos|taxa b[aá]sica/i], DI_CURVE: ['MACRO', /curva\s+di|\bdi\b futur|juros futuros/i], INFLATION: ['MACRO', /ipca|infla[cç]/i], GDP: ['MACRO', /\bpib\b/i], AGG_CREDIT: ['MACRO', /cr[eé]dito (?:agregado|ao consumidor|banc)|\bcr[eé]dito\b/i], FX_RATE: ['MACRO', /d[oó]lar|c[aâ]mbio/i],
@@ -628,8 +706,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (ev.state === 'EVENT_FOUND') {
       const strong = ev.relevance === 'HIGH' || ev.relevance === 'CRITICAL';
       const v = ev.impact === 'POSITIVE' ? 'COMPRA' : (ev.impact === 'NEGATIVE' && strong) ? 'VENDA' : 'AGUARDA';
-      const list = ev.events.slice(0, 6).map(e => '[' + e.category + '] ' + e.title + ' (' + e.date + ') ' + (e.impact || 'n/d') + '/' + (e.relevance || 'n/d')).join(' ; ');
-      return { v, r: 'EVENT_FOUND | NET_EVENT_BIAS=' + (ev.impact || 'NAO CLASSIFICADO') + ' (netEventBias ' + (ev.netEventBias === null ? 'n/d' : ev.netEventBias) + ', relevancia max ' + (ev.relevance || 'n/d') + ') | eventos: ' + list };
+      const list = ev.events.slice(0, 6).map(e => '[' + e.category + '] ' + e.title + ' (' + e.date + ') ' + (e.impact || 'n/d') + '/' + (e.relevance || 'n/d') + (e.eventValidUntil ? ' [ativo ate ' + e.eventValidUntil + ', decay ' + (e.eventDecay === undefined || e.eventDecay === null ? 'n/d' : e.eventDecay) + ']' : '')).join(' ; ');
+      return { v, r: (ev.persistence && ev.persistence.fromMemory ? 'EVENTO_ATIVO_POR_PERSISTENCIA(' + ev.persistence.fromMemory + ') | ' : '') + 'EVENT_FOUND | NET_EVENT_BIAS=' + (ev.impact || 'NAO CLASSIFICADO') + ' (netEventBias ' + (ev.netEventBias === null ? 'n/d' : ev.netEventBias) + ', relevancia max ' + (ev.relevance || 'n/d') + ') | eventos: ' + list };
     }
     if (ev.state === 'EVENT_NOT_FOUND') return { v: 'AGUARDA', r: 'EVENT_NOT_FOUND | movimento atipico (' + ev.reasons.join('; ') + ') sem evento verificavel apos ' + ev.searchesRun + ' buscas. Causa desconhecida: tratar como risco, nao como ausencia de catalisador.' };
     return { v: 'AGUARDA', r: 'EVENT_UNCERTAIN | movimento atipico (' + ev.reasons.join('; ') + ') com investigacao inconclusiva' + (ev.notes ? ' (' + ev.notes + ')' : '') + '. Causa desconhecida.' };
@@ -654,7 +732,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // COBERTURA QUE GOVERNA O SCORE: weightedCoveragePct (grupos ponderados pela verificacao de fonte). rawCoveragePct (grupos presentes / grupos do
   // modelo) so informa: conta campo de baixo peso e dado nao verificado como cheio, portanto NUNCA libera o score sozinha.
   // Sem metadata de campos (legado) nao ha cobertura ponderada: usa a bruta (status). Limiar PROVISORIO.
-  const WEIGHTED_COVERAGE_MIN = 35;
+  // MIN_WEIGHTED_COVERAGE = 50 (PROVISORIO, decisao de projeto): so ha score se pelo menos METADE do modelo estiver coberta por dado verificado (RI/CVM/B3).
+  // Consequencia deliberada: dado 100% secundario (peso 0,4) tem teto de 40% e NUNCA gera score; 43% (ex.: 1 grupo primario + 5 secundarios) tambem nao.
+  const MIN_WEIGHTED_COVERAGE = 50, WEIGHTED_COVERAGE_MIN = MIN_WEIGHTED_COVERAGE;
   function fundamentalCoverage(fun, model, fields) {
     const m = FUND_MODELS[model] || FUND_MODELS.DEFAULT, f = fun || {};
     const q = (k) => { if (!fields) return 1; if (fields[k]) return STATUS_WEIGHT[fields[k].status] || 0; for (const ck in LEGACY_ALIASES) if (LEGACY_ALIASES[ck].indexOf(k) >= 0 && fields[ck]) return STATUS_WEIGHT[fields[ck].status] || 0; return 0; };
@@ -663,8 +743,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const pct = Math.round(have.length / m.groups.length * 100), wpct = Math.round(wsum / m.groups.length * 100);
     const status = pct >= 80 ? 'COMPLETE' : pct >= 50 ? 'PARTIAL' : 'INSUFFICIENT';
     const dataQuality = !have.length ? 'NONE' : primaryGroups === have.length ? 'VERIFIED_PRIMARY' : primaryGroups === 0 ? 'SECONDARY_UNVERIFIED' : 'MIXED';
-    const scoreAllowed = fields ? wpct >= WEIGHTED_COVERAGE_MIN : status !== 'INSUFFICIENT';
-    return { model, status, coveragePct: pct, rawCoveragePct: pct, weightedCoveragePct: wpct, governingCoverage: fields ? 'WEIGHTED' : 'RAW_LEGACY', weightedCoverageMin: WEIGHTED_COVERAGE_MIN, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed, fundamentalVote: scoreAllowed ? null : 'INSUFFICIENT_DATA' };
+    const scoreAllowed = fields ? wpct >= MIN_WEIGHTED_COVERAGE : status !== 'INSUFFICIENT';
+    return { model, status, coveragePct: pct, rawCoveragePct: pct, weightedCoveragePct: wpct, governingCoverage: fields ? 'WEIGHTED' : 'RAW_LEGACY', weightedCoverageMin: MIN_WEIGHTED_COVERAGE, minWeightedCoverage: MIN_WEIGHTED_COVERAGE, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed, fundamentalVote: scoreAllowed ? null : 'INSUFFICIENT_DATA' };
   }
   // Entrada do modulo FUNDAMENTOS em sis. Score nao calculado => voto INSUFFICIENT_DATA, s=null, UI 'N/A' (nunca 50, nunca AGUARDA por default).
   function fundamentalSis(cov, score, llmFun) {
@@ -724,6 +804,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (/(^|\.)cvm\.gov\.br$/.test(h)) return 'CVM';
     if (/(^|\.)b3\.com\.br$/.test(h)) return 'B3';
     if (/^(www\.)?(ri|ir|investidores|investor|investors)\./.test(h) || /(^|\.)mziq\.com$/.test(h)) return 'RI';
+    if (/(^|\.)(?:mziq\.com|mzgroup\.com\.br|mz-filemanager\.com|rad\.cvm\.gov\.br|cvm\.gov\.br|sistemas\.cvm\.gov\.br|b3\.com\.br|sistemaswebb3-listados\.b3\.com\.br|ri\.[a-z0-9-]+\.com(?:\.br)?|ir\.[a-z0-9-]+\.com(?:\.br)?|investidores\.[a-z0-9-]+\.com(?:\.br)?)$/.test(h)) return /cvm\.gov\.br$/.test(h) ? 'CVM' : /b3\.com\.br$/.test(h) ? 'B3' : 'RI';
     if (/\/(?:ri|investidores|relacoes-com-investidores|relacao-com-investidores|investor-relations|central-de-resultados)(?:[\/?#.-]|$)/.test(String(url).toLowerCase().replace(/^https?:\/\/[^\/]+/, ''))) return /(^|\.)(?:ri|ir)\./.test(h) || h.split('.').length >= 2 ? 'RI' : 'WEB_SECONDARY'; // pagina de RI no dominio da companhia (ex.: movida.com.br/ri/...)
     if (/consenso|consensus|estimat|forecast|projec/i.test(String(url))) return 'CONSENSUS';
     if (/(^|\.)(?:fundamentus\.com\.br|statusinvest\.com\.br|investidor10\.com\.br|investing\.com|tradingview\.com|finance\.yahoo\.com|brapi\.dev|infomoney\.com\.br|suno\.com\.br|valor\.globo\.com|maisretorno\.com|oplab\.com\.br)$/.test(h)) return 'WEB_SECONDARY';
@@ -838,6 +919,22 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. MACRO=' + dm.macro.join(', ') + ' | SETOR=' + dm.sector.join(', ') + ' | EMPRESA(vem dos FUNDAMENTOS, nao da macro)=' + dm.company.join(', ') + '. Um mesmo fator de risco e contado UMA vez (RISK_LEDGER). ' + dollarRule : '' };
   }
 
+  // ---------- MFI e VWAP: interpretacao contextual (nunca 'distribuicao' sem divergencia/price action; VWAP nao e metrica de fluxo) ----------
+  function interpretMFI(mfi, sinal) {
+    const m = num(mfi); if (m === null) return { value: null, zone: 'UNAVAILABLE', text: 'MFI indisponivel', distributionClaimAllowed: false };
+    const zone = m < 20 ? 'OVERSOLD' : m < 40 ? 'WEAK' : m < 60 ? 'NEUTRAL' : m < 80 ? 'POSITIVE_ELEVATED' : 'OVERBOUGHT';
+    const lab = { OVERSOLD: 'sobrevendido (<20)', WEAK: 'fraco (20-40)', NEUTRAL: 'neutro (40-60)', POSITIVE_ELEVATED: 'fluxo financeiro positivo/elevado (60-80)', OVERBOUGHT: 'zona de sobrecompra (>=80)' }[zone];
+    return { value: m, zone, text: 'MFI ' + String(m).replace('.', ',') + ': ' + lab + '. Nao interprete como distribuicao sem divergencia/price action compativel.', distributionClaimAllowed: sinal === 'DISTRIBUICAO' && m < 40 };
+  }
+  function interpretVwap(diffPct) {
+    const d = num(diffPct); if (d === null) return { value: null, level: 'UNAVAILABLE', text: 'VWAP indisponivel' };
+    const a = Math.abs(d), side = d >= 0 ? 'acima' : 'abaixo', pc = a.toFixed(2).replace('.', ',') + '%';
+    const level = a < 0.25 ? 'IN_LINE' : a < 1 ? 'SLIGHT' : a < 2.5 ? 'MODERATE' : 'FAR';
+    const text = level === 'IN_LINE' ? 'preco praticamente na VWAP (' + pc + ' ' + side + '), sinal intraday neutro'
+      : level === 'SLIGHT' ? 'preco levemente ' + side + ' da VWAP (' + pc + '), sinal intraday marginalmente ' + (d >= 0 ? 'positivo/neutro' : 'negativo/neutro')
+      : level === 'MODERATE' ? 'preco ' + side + ' da VWAP (' + pc + '), sinal intraday ' + (d >= 0 ? 'positivo' : 'negativo') : 'preco bem ' + side + ' da VWAP (' + pc + '), sinal intraday ' + (d >= 0 ? 'positivo' : 'negativo') + ' mais claro';
+    return { value: d, level, side: d >= 0 ? 'ABOVE' : 'BELOW', text: text + '. VWAP e preco medio ponderado por volume: nao e metrica de fluxo.' };
+  }
   // ---------- confluencia: rotulo de FORCA (nao e recomendacao operacional) ----------
   function confluenceLevel(score) {
     const s = num(score); if (s === null) return { score: null, bias: 'UNKNOWN', level: 'UNKNOWN', text: 'CONFLUENCE_SCORE=n/d' };
@@ -993,7 +1090,13 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       macdVsSignal: mc.macdVsSignal, macdHistogramExpected: mc.histogramExpected, macdHistogramConsistent: mc.histogramConsistent, macdText: mc.text,
       upsideToResistancePct: (g.price > 0 && num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia) !== null) ? upsidePct(g.price, ind.suporte_resistencia.resistencia) : null,
       mmStack: st.stack, trendShort: tr.trendShort, trendMedium: tr.trendMedium, trendLong: tr.trendLong, trendRegime: tr.trendRegime,
-      volume: classifyVolume(ind.indicadores && ind.indicadores.volume && ind.indicadores.volume.ratio, { intraday: o.intraday === undefined ? isB3Session(new Date()) : !!o.intraday, volumeToday: o.volumeToday !== undefined ? o.volumeToday : (ind.indicadores && ind.indicadores.volume && ind.indicadores.volume.atual) }),
+      mfi: interpretMFI(ind.smart_money && ind.smart_money.money_flow_index, ind.smart_money && ind.smart_money.sinal),
+      vwapReading: interpretVwap(ind.indicadores && ind.indicadores.vwap && ind.indicadores.vwap.diferenca_pct),
+      volume: (() => {
+        const iv = (ind.indicadores && ind.indicadores.volume) || {}, intr = o.intraday === undefined ? isB3Session(new Date()) : !!o.intraday;
+        const vm = volumeMetrics({ today: o.volumeToday !== undefined ? o.volumeToday : iv.atual, todayUnit: o.volumeUnit || iv.unit, avg: iv.media20, avgUnit: iv.unit, lotSize: o.lotSize, indicatorRatio: iv.ratio, intraday: intr });
+        const v = classifyVolume(vm.ratio, { intraday: intr, volumeToday: vm.todayShares !== null ? vm.todayShares : (o.volumeToday !== undefined ? o.volumeToday : iv.atual), integrity: vm }); v.metrics = vm; return v;
+      })(),
       integrityStatus: status, integrityErrors: errs,
       targetSource: 'ATR_RESISTENCIA_DETERMINISTICO',
       engineSchemaVersion: ENGINE_SCHEMA_VERSION, analysisSchemaVersion: ANALYSIS_SCHEMA_VERSION
@@ -1041,6 +1144,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + 'ALVO30D_X_RESISTENCIA=' + g.target30ToResistance.relation + ' | ' + g.target30ToResistance.text + ' | ' + g.target30ToResistance.distanceText + ' (NUNCA troque valores entre 15D e 30D; nunca percentual com sinal negativo)\n'
       + 'MACD_VS_SIGNAL=' + g.macdVsSignal + ' | ' + g.macdText + '\n'
       + 'TREND_SHORT=' + g.trendShort + ' | TREND_MEDIUM=' + g.trendMedium + ' | TREND_LONG=' + g.trendLong + ' | TREND_REGIME=' + g.trendRegime + '\n'
+      + 'MFI_INTERPRETACAO=' + g.mfi.text + '\n'
+      + 'VWAP_INTERPRETACAO=' + g.vwapReading.text + '\n'
       + 'VOLUME=' + g.volume.label + (g.volume.ratio !== null ? ' (' + g.volume.ratio.toFixed(2) + 'x)' : '') + ' | Volume e fator de CONFIRMACAO, nunca veto: NAO use "red flag" para volume.' + (g.volume.info ? ' ' + g.volume.info : '') + '\n'
       + 'ABOVE = preco acima da media; BELOW = abaixo; UNKNOWN = dado indisponivel (nao comente).\n'
       + '=== FIM VALORES OFICIAIS ===\n';
@@ -1119,6 +1224,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (/red\s*flag[^.!?]{0,80}(?:volume|liquidez)|(?:volume|liquidez)[^.!?]{0,80}red\s*flag/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Volume nao e veto: "red flag" para volume e proibido (fator de confirmacao)' });
     if (/opera[cç][õo]es?\s+globais|opera[cç][aã]o\s+global|presen[cç]a\s+global|receitas?\s+em\s+m[uú]ltiplas\s+moedas/i.test(t) && !(g.geography && g.geography.foreignRevenueExposure === 'EVIDENCED')) out.push({ severity: 'BLOCK', issue: 'Afirmacao de operacao global/receita em multiplas moedas sem evidencia de receita no exterior' });
     if (/conflu[eê]ncia[^.!?]{0,50}\b(?:compra|venda)(?:[\s_]forte)?\b/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Confluencia e subscore de FORCA (FRACO/MODERADO/FORTE/MUITO_FORTE); nao use COMPRA/VENDA' });
+    if (g.mfi) splitSentences(t).forEach(s => { if (/\bmfi\b|money flow|fluxo financeiro/i.test(s) && /distribui[cç][aã]o/i.test(s) && !g.mfi.distributionClaimAllowed) out.push({ severity: 'BLOCK', issue: 'MFI ' + (g.mfi.value === null ? 'n/d' : g.mfi.value) + ' (' + g.mfi.zone + ') nao autoriza falar em distribuicao' }); });
+    splitSentences(t).forEach(s => { if (/\bvwap\b/i.test(s) && /fluxo\s+(?:moderado|forte|fraco|institucional|comprador|vendedor|positivo|negativo)/i.test(s)) out.push({ severity: 'BLOCK', issue: 'VWAP nao e metrica de fluxo: nao qualificar fluxo a partir da VWAP' }); });
+    if (g.activeEventCount > 0 && /sem\s+catalisador|SEM_CATALISADOR/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Ha ' + g.activeEventCount + ' evento(s) ativo(s) na janela de persistencia: nao escreva SEM_CATALISADOR' });
     // MACD x Signal: relacao oficial; texto contraditorio e removido/regenerado
     if (g.macdVsSignal) {
       const exp = (x) => x === 'acima' ? 'BELOW' : 'ABOVE';  // "signal acima do macd" => MACD abaixo do Signal
@@ -1223,7 +1331,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -3303,7 +3411,11 @@ async function analyze(tickerOverride) {
       trig.triggered ? investigateEvent(ticker, fundamentals?.setor, trig) : Promise.resolve(null),
       fundamentalFallback(ticker, fundamentals?.setor) // sempre: a API de multiplos nao e fonte de verdade (ex.: MOVI3 ROE 32% x RI 14,7%)
     ]);
-    const ev = AtlasCore.normalizeEventResult(evRaw, trig);
+    // gatilho = DESCOBERTA; o evento descoberto entra no ledger (activeEvents) e continua ativo pela janela de persistencia (CRITICAL 3 / HIGH 2 / MEDIUM 1 / LOW 1 pregoes)
+    const evNew = AtlasCore.normalizeEventResult(evRaw, trig);
+    const evStore = AtlasCore.updateActiveEvents(loadActiveEvents(), ticker, evNew.events, todayISO); saveActiveEvents(evStore);
+    const ev = AtlasCore.composeEventResult(evNew, AtlasCore.activeEventsFor(evStore, ticker, todayISO), trig);
+    geometry.activeEventCount = (ev.events || []).length;
     const fres = AtlasCore.resolveFundamentals([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)]); // primaria > web > API
     const fcov = AtlasCore.fundamentalCoverage(fres.flat, fmodel, fres.fields);
     const fscore = fcov.scoreAllowed ? AtlasCore.scoreFundamentals(fres.fields, fmodel) : { score: null, components: [] };
@@ -3313,9 +3425,12 @@ async function analyze(tickerOverride) {
     const macro = AtlasCore.macroPlan(fmodel, geography);
     const macroItems = macro.priorities ? await sectorMacro(macro) : [];
     AtlasCore.applyRiskLedger(ev, macroItems); // cada riskFactorId penalizado UMA vez (MACRO/SETOR/EMPRESA); noticia duplicada so atualiza relevancia/confianca
+    fres.provenance = AtlasCore.provenanceLog([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)]); // todos os candidatos por campo (valor/host/tipo/status) para auditar a fonte vencedora
+    console.info("[ATLAS][FUND][PROVENANCE]", ticker, fres.provenance, fb && fb.diagnostics);
     if (fres.errors.length || fres.conflicts.length) console.warn("[ATLAS][FUNDAMENTOS]", ticker, { errors: fres.errors, conflicts: fres.conflicts });
     const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | NET_EVENT_BIAS="+(ev.netEventBiasLabel||ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
-    const ledgerBlock = (ev.riskLedger && ev.riskLedger.entries.length) ? "\n--- RISK_LEDGER (oficial; cada fator penalizado UMA vez) ---\n"+ev.riskLedger.entries.map(e=>"- "+e.riskFactorId+" | dominio="+e.domain+" | contabilizado em "+(e.penaltyBookedIn||"n/d")+" | peso "+e.penaltyWeight+" | confirmacoes de noticia "+e.newsConfirmations).join("\n")+"\nPROIBIDO penalizar de novo, em MACRO/NOTICIAS/FUNDAMENTOS, um fator ja listado aqui; noticia repetida so aumenta confianca/relevancia.\n" : "";
+    const activeBlock = (ev.persistence && ev.persistence.activeCount) ? "\n--- EVENTOS_ATIVOS (memoria; "+ev.persistence.activeCount+" ativo(s), "+ev.persistence.fromMemory+" por persistencia) ---\n"+ev.events.map(e=>"- ["+e.relevance+"/"+e.impact+"] "+e.title+" ("+e.date+") ativo ate "+e.eventValidUntil+" | decay "+e.eventDecay).join("\n")+"\nNAO escreva SEM_CATALISADOR enquanto houver evento ativo; um retorno pequeno hoje NAO invalida evento material recente.\n" : "";
+    const ledgerBlock = activeBlock + ((ev.riskLedger && ev.riskLedger.entries.length) ? "\n--- RISK_LEDGER (oficial; cada fator penalizado UMA vez) ---\n"+ev.riskLedger.entries.map(e=>"- "+e.riskFactorId+" | dominio="+e.domain+" | contabilizado em "+(e.penaltyBookedIn||"n/d")+" | peso "+e.penaltyWeight+" | confirmacoes de noticia "+e.newsConfirmations).join("\n")+"\nPROIBIDO penalizar de novo, em MACRO/NOTICIAS/FUNDAMENTOS, um fator ja listado aqui; noticia repetida so aumenta confianca/relevancia.\n" : "");
     const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
     const geoBlock = "\nGEOGRAFIA (oficial): operationalGeography="+geography.operationalGeography+" | foreignCurrencyDebtExposure="+geography.foreignCurrencyDebtExposure+" | foreignRevenueExposure="+geography.foreignRevenueExposure+"\n-> "+geography.text+" PROIBIDO dizer operacoes globais/receitas em multiplas moedas sem foreignRevenueExposure=EVIDENCED.\n";
     const extraFun = "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
@@ -6067,6 +6182,9 @@ async function gerarRelatorio() {
 
 // ─── FUNDAMENTALISTA ──────────────────────────────────────────
 // ─── BUSCA WEB (EVENT_INVESTIGATION e fallback fundamental) ─────
+// memoria de eventos (activeEvents): localStorage por navegador/dispositivo (nao sincroniza entre dispositivos)
+function loadActiveEvents() { try { return JSON.parse(localStorage.getItem("atlas_active_events_v1") || "{}") || {}; } catch(e) { return {}; } }
+function saveActiveEvents(s) { try { localStorage.setItem("atlas_active_events_v1", JSON.stringify(s)); } catch(e) { console.warn("[ATLAS][EVENT] ledger nao salvo:", e.message); } }
 async function callClaudeWebJson(prompt) {
   const r = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt, web: true }) });
   if (!r.ok) throw new Error("web "+r.status);
@@ -6097,19 +6215,25 @@ async function investigateEvent(ticker, setor, trig) {
 // Fundamentos: fonte primaria (RI/CVM/B3) tem prioridade absoluta. 1a passada SO primarias; 2a (secundaria) so se faltar muito.
 // Retorna { sets:[mapas de campos com metadata], geography } ou null. A classificacao da fonte e feita pelo nucleo a partir da URL.
 async function fundamentalFallback(ticker, setor) {
-  const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRental":{...},"marginEbitdaUsedCars":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
+  const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRac":{...},"marginEbitdaGtf":{...},"marginEbitdaRentalTotal":{...},"marginEbitdaUsedCars":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
   const geo = '"geography":{"operationalPresence":"Brazil|global|mixed|unknown","internationalDebt":true,"foreignRevenuePct":null,"foreignRevenueEvidence":"url ou vazio"}';
   const common = " Cada campo = {value, unit, period, source_url, denominator} (denominator = base do indice, ex.: 'lucro liquido LTM / patrimonio liquido medio'; ROE e ROIC devem ser os LTM do release, nao anualizacao do trimestre); dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
   const p1 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Busque SOMENTE fontes PRIMARIAS: o release de resultados / central de resultados do ULTIMO trimestre no site de Relacoes com Investidores (RI) da companhia, e o ITR/DFP na CVM (rad.cvm.gov.br) ou B3. NAO use portais, blogs ou agregadores."+common;
   const p2 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Fontes primarias nao trouxeram dados suficientes. Busque fontes secundarias confiaveis (consenso, portais financeiros) para os campos ainda ausentes; informe sempre a URL e o periodo."+common;
-  const sets = []; let geography = null, any = false;
+  // p1c: versao COMPACTA da 1a passada (so metricas-chave). O JSON completo pode estourar max_tokens e o parse falha: sem isso a passada PRIMARIA era perdida em silencio e so a secundaria sobrava.
+  const p1c = "Use a ferramenta de busca web. Empresa B3: "+ticker+". SOMENTE fontes PRIMARIAS (RI da companhia, release do ULTIMO trimestre, ITR/DFP na CVM ou B3). Responda CURTO, APENAS JSON: {\"fields\":{\"revenue\":{\"value\":null,\"unit\":\"R$ mi\",\"period\":\"3T26\",\"source_url\":\"\"},\"ebitda\":{...},\"netIncome\":{...},\"roe\":{\"period\":\"3T26 LTM\"},\"roic\":{\"period\":\"3T26 LTM\"},\"netDebtEbitda\":{...},\"marginEbitdaConsolidated\":{...}}}. Cada campo = {value, unit, period, source_url}. Use null se nao achar; nao estime.";
+  const sets = [], diag = []; let geography = null, any = false;
   for (const p of [p1, p2]) {
-    try {
-      const j = await callClaudeWebJson(p); any = true;
-      sets.push(AtlasCore.fundFromWeb(j)); if (!geography && j.geography) geography = j.geography;
-      const prim = Object.values(sets[sets.length-1]).filter(f => f.verified).length;
-      if (p === p1 && prim >= 5) break; // primarias suficientes: nao busca secundarias
-    } catch(e) { console.warn("[ATLAS][FUND] fallback falhou:", e.message); }
+    let j = null;
+    try { j = await callClaudeWebJson(p); }
+    catch(e) {
+      diag.push({ pass: p === p1 ? "p1" : "p2", error: e.message }); console.warn("[ATLAS][FUND] fallback falhou:", e.message);
+      if (p === p1) { try { j = await callClaudeWebJson(p1c); diag.push({ pass: "p1c", ok: true }); } catch(e2) { diag.push({ pass: "p1c", error: e2.message }); } }
+    }
+    if (!j) continue; any = true;
+    sets.push(AtlasCore.fundFromWeb(j)); if (!geography && j.geography) geography = j.geography;
+    const prim = Object.values(sets[sets.length-1]).filter(f => f.verified).length;
+    if (p === p1 && prim >= 5) break; // primarias suficientes: nao busca secundarias
   }
   // PRIMARY SOURCE TAMBEM NA PROVENIENCIA: se metricas-chave ficaram sem fonte primaria verificada, busca novamente SO em RI/CVM/B3 para elas.
   if (any) {
@@ -6122,7 +6246,7 @@ async function fundamentalFallback(ticker, setor) {
       }
     } catch(e) { console.warn("[ATLAS][FUND] retry primario falhou:", e.message); }
   }
-  return any ? { sets, geography } : null;
+  return any ? { sets, geography, diagnostics: diag } : null;
 }
 // Macro setorial (so para modelos com prioridades, ex.: LOCADORA). Itens sem URL/data sao descartados.
 async function sectorMacro(plan) {
