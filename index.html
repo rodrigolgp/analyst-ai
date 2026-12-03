@@ -433,6 +433,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return { valid: true, reason: null, rr: reward / risk, risk_abs: risk, reward_abs: reward };
   }
   const upsidePct = (entry, target) => { const e = num(entry), t = num(target); return (e > 0 && t !== null) ? (t - e) / e * 100 : null; };
+  const MAX_DOWNSIDE_PCT = 8; // limite de risco do stop (downside maximo aceito); gate deterministico
   const downsidePct = (entry, stop) => { const e = num(entry), s = num(stop); return (e > 0 && s !== null) ? (s - e) / e * 100 : null; };
   // distancias a partir do preco atual (monitor, carteira, alertas)
   const distanceToStopPct = (price, stop) => { const p = num(price), s = num(stop); return (p > 0 && s !== null) ? (p - s) / p * 100 : null; };
@@ -686,6 +687,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // events: normalizados (impact/relevance); macroItems: [{factor,value,direction,...}] do levantamento setorial/macro (dono do fator quando existe).
   // Regra: entrada do ledger = 1 por riskFactorId. Peso da penalidade = maior relevancia entre as fontes, contada UMA vez. Fontes extras de NEWS
   // so atualizam relevancia/confianca (relevanceUpdate/confidenceUpdate), com penaltyApplied=false.
+  function riskDomainOf(text) { const id = inferRiskFactorId(text); return id ? RISK_FACTORS[id][0] : null; }
   function buildRiskLedger(events, macroItems) {
     const entries = {}, order = [], notes = [];
     const get = (id, domain) => { if (!entries[id]) { entries[id] = { riskFactorId: id, domain, owner: null, direction: null, relevance: null, penaltyWeight: 0, penaltyApplied: true, sources: [], newsConfirmations: 0, confidenceBoost: 0 }; order.push(id); } return entries[id]; };
@@ -705,7 +707,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       if (applied && hasMacro) { const ms = e.sources.find(s => s.kind === 'SECTOR_MACRO'); ms.penaltyWeight = w; ms.penaltyApplied = true; }
       e.penaltyBookedIn = hasMacro ? e.domain + '_SCORE' : (e.domain === 'NEWS' ? 'NEWS_SCORE' : e.domain + '_SCORE_VIA_NEWS');
       e.sources.push({ kind: 'NEWS', ref: ev.title, relevance: ev.relevance, impact: ev.impact, confidence: ev.confidence || null, penaltyWeight: newsPenalty ? w : 0, penaltyApplied: newsPenalty });
-      return Object.assign({}, ev, { riskFactorId: RISK_FACTORS[id] ? id : null, riskDomain: dom, penaltyApplied: newsPenalty, penaltyBookedIn: e.penaltyBookedIn, relevanceUpdate: !newsPenalty && dupOfOwner ? ev.relevance : null, confidenceUpdate: !newsPenalty && dupOfOwner ? (ev.confidence || 'CONFIRMED') : null, countedIn: id });
+      const cat = (dom === 'SECTOR' && (ev.category === 'COMPANY' || ev.category === 'OTHER')) ? 'SECTOR_FUNDAMENTAL' : (dom === 'MACRO' && (ev.category === 'COMPANY' || ev.category === 'OTHER')) ? 'MACRO' : ev.category;
+      return Object.assign({}, ev, { category: cat, categoryOriginal: cat !== ev.category ? ev.category : undefined, riskFactorId: RISK_FACTORS[id] ? id : null, riskDomain: dom, penaltyApplied: newsPenalty, penaltyBookedIn: e.penaltyBookedIn, relevanceUpdate: !newsPenalty && dupOfOwner ? ev.relevance : null, confidenceUpdate: !newsPenalty && dupOfOwner ? (ev.confidence || 'CONFIRMED') : null, countedIn: id });
     });
     const list = order.map(id => entries[id]);
     const eff = list.filter(e => e.penaltyWeight > 0).map(e => ({ riskFactorId: e.riskFactorId, impact: e.direction, relevance: e.relevance }));
@@ -995,13 +998,13 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
   // MACRO (economia), SETOR (mercado de veiculos) e EMPRESA (balanco/guidance) sao dominios DISTINTOS: cada fator tem UM dono (ver RISK_FACTORS).
   const MACRO_BY_MODEL = { LOCADORA: { macro: ['Selic', 'curva DI', 'custo da divida', 'credito', 'inflacao', 'PIB'], sector: ['preco de veiculos novos', 'preco de veiculos usados', 'depreciacao da frota', 'valor residual dos seminovos', 'concorrencia chinesa', 'demanda por locacao'], company: ['alavancagem', 'ROIC', 'margens', 'fluxo de caixa', 'guidance'] } };
-  const MACRO_MODELS = { LOCADORA: MACRO_BY_MODEL.LOCADORA.macro.concat(MACRO_BY_MODEL.LOCADORA.sector) };
+  const MACRO_MODELS = { LOCADORA: MACRO_BY_MODEL.LOCADORA.macro.slice() }; // MACRO = so fatores macroeconomicos puros; fatores do setor ficam em sectorFactors (dono: SECTOR_FUNDAMENTAL)
   function macroPlan(model, geo) {
     const pr = MACRO_MODELS[model] || null, dollar = !!(geo && geo.foreignCurrencyDebtExposure === true);
     const dollarRule = dollar ? 'DOLAR: relevante SOMENTE pela exposicao financeira comprovada (divida em moeda estrangeira), nao por operacao global.' : 'DOLAR: sem exposicao financeira em moeda estrangeira comprovada; nao tratar o cambio como fator central e nao alegar operacao global.';
     const dm = MACRO_BY_MODEL[model] || null;
-    return { model, priorities: pr, macroFactors: dm ? dm.macro : [], sectorFactors: dm ? dm.sector : [], companyFactors: dm ? dm.company : [], dollarRelevant: dollar, dollarRule,
-      text: pr ? 'MACRO SETORIAL (' + model + ') - priorize: ' + pr.join('; ') + '. MACRO=' + dm.macro.join(', ') + ' | SETOR=' + dm.sector.join(', ') + ' | EMPRESA(vem dos FUNDAMENTOS, nao da macro)=' + dm.company.join(', ') + '. Um mesmo fator de risco e contado UMA vez (RISK_LEDGER). ' + dollarRule : '' };
+    return { model, priorities: pr, sectorPriorities: dm ? dm.sector : [], fetchList: pr ? pr.concat(dm.sector) : [], macroFactors: dm ? dm.macro : [], sectorFactors: dm ? dm.sector : [], companyFactors: dm ? dm.company : [], dollarRelevant: dollar, dollarRule,
+      text: pr ? 'MACRO (' + model + ', somente macroeconomia) - priorize: ' + pr.join('; ') + '. SETOR (SECTOR_FUNDAMENTAL, fora do MACRO) = ' + dm.sector.join(', ') + ' | EMPRESA(vem dos FUNDAMENTOS, nao da macro)=' + dm.company.join(', ') + '. Um mesmo fator de risco e contado UMA vez (RISK_LEDGER). ' + dollarRule : '' };
   }
 
   // ---------- MFI e VWAP: interpretacao contextual (nunca 'distribuicao' sem divergencia/price action; VWAP nao e metrica de fluxo) ----------
@@ -1092,6 +1095,12 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // ---------- PRE_DECISION_CHECK + geometria canonica ----------
   // integrityStatus: OK | ERRO_DE_INTEGRIDADE (estrutura impossivel) | DADOS_INSUFICIENTES (falta preco/stop/alvo)
   //                  | SEM_UPSIDE (alvo nao acima do preco: situacao real de mercado, nao corrupcao de dado)
+  // STOP_RISK_GATE: |downside| <= limite => PASS, senao FAIL. O texto oficial vem do engine; o LLM nao pode reinterpretar a relacao.
+  function stopRiskGate(downside) {
+    const d = num(downside); if (d === null) return { gate: 'UNAVAILABLE', text: () => 'Risco do stop indisponivel.' };
+    const ad = Math.abs(d), pass = ad <= MAX_DOWNSIDE_PCT + 1e-9, fp = (v) => String(Math.round(v * 100) / 100).replace('.', ',');
+    return { gate: pass ? 'PASS' : 'FAIL', text: (stop) => 'Stop estrutural em R$' + fp(num(stop)) + ' implica risco de ' + fp(ad) + '%, ' + (pass ? 'dentro do limite de ' : 'acima do limite de ') + MAX_DOWNSIDE_PCT + '%.' };
+  }
   function calculateTradeGeometry(input) {
     const price = cents(input.price), stop = cents(input.stop), t15 = cents(input.target15), t30 = cents(input.target30);
     const errors = [], missing = [], noUpside = [];
@@ -1116,7 +1125,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     if (errors.length) integrityStatus = 'ERRO_DE_INTEGRIDADE';
     else if (missing.length) integrityStatus = 'DADOS_INSUFICIENTES';
     else if (noUpside.length && (t15 === null || !(t15 > price)) && (t30 === null || !(t30 > price))) integrityStatus = 'SEM_UPSIDE';
-    return { price, stop, target15: t15, target30: t30, riskAbs, downsidePct: downside,
+    const sg = stopRiskGate(downside);
+    return { price, stop, target15: t15, target30: t30, riskAbs, downsidePct: downside, stopRiskGate: sg.gate, maxDownsidePct: MAX_DOWNSIDE_PCT, stopRiskText: sg.text(stop),
       reward15Abs: a.rewardAbs, upside15Pct: a.upsidePct, rr15: a.rr,
       reward30Abs: b.rewardAbs, upside30Pct: b.upsidePct, rr30: b.rr,
       integrityStatus, integrityErrors: errors.concat(missing.map(m => 'ausente: ' + m), noUpside) };
@@ -1162,7 +1172,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     }
     return {
       currentPrice: g.price, priceSource, stopPrice: g.stop, target15d: g.target15, target30d: g.target30,
-      riskAbs: g.riskAbs, downsidePct: g.downsidePct,
+      riskAbs: g.riskAbs, downsidePct: g.downsidePct, stopRiskGate: g.stopRiskGate, maxDownsidePct: g.maxDownsidePct, stopRiskText: g.stopRiskText,
       reward15Abs: g.reward15Abs, upside15dPct: g.upside15Pct, rewardRisk15d: g.rr15,
       reward30Abs: g.reward30Abs, upside30dPct: g.upside30Pct, rewardRisk30d: g.rr30,
       priceVsMm9: priceVsMA(g.price, m.mm9), priceVsMm21: priceVsMA(g.price, m.mm21),
@@ -1220,7 +1230,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const f = (v) => v === null || v === undefined ? 'N/D' : (typeof v === 'number' ? v.toFixed(2) : v);
     return '\n=== VALORES OFICIAIS (CALCULADOS DETERMINISTICAMENTE) ===\n'
       + 'Estes valores sao a unica fonte numerica oficial. NAO recalcule. NAO substitua. NAO infira valores diferentes. Sua funcao e interpretar.\n'
-      + 'PRICE=' + f(g.currentPrice) + ' | STOP=' + f(g.stopPrice) + ' | DOWNSIDE=' + fmtPct(g.downsidePct) + '\n'
+      + 'PRICE=' + f(g.currentPrice) + ' | STOP=' + f(g.stopPrice) + ' | DOWNSIDE=' + fmtPct(g.downsidePct) + ' | STOP_RISK_GATE=' + g.stopRiskGate + ' (limite ' + g.maxDownsidePct + '%)\n'
+      + 'STOP_RISK_TEXTO_OFICIAL: ' + g.stopRiskText + ' NAO reinterprete: com gate FAIL e proibido dizer "dentro do limite"/"aceitavel".\n'
       + 'TARGET_15D=' + f(g.target15d) + ' | UPSIDE_15D=' + fmtPct(g.upside15dPct) + ' | RR_15D=' + fmtRewardRisk(g.rewardRisk15d) + '\n'
       + 'TARGET_30D=' + f(g.target30d) + ' | UPSIDE_30D=' + fmtPct(g.upside30dPct) + ' | RR_30D=' + fmtRewardRisk(g.rewardRisk30d) + '\n'
       + 'PRICE_VS_MM9=' + g.priceVsMm9 + ' | PRICE_VS_MM21=' + g.priceVsMm21 + ' | PRICE_VS_MM50=' + g.priceVsMm50 + ' | PRICE_VS_MM200=' + g.priceVsMm200 + '\n'
@@ -1280,6 +1291,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   const MM_RE = /\b(acima|abaixo)\s+d[aeo]s?\s+(?:a\s+)?(?:mm|m[eé]dias?(?:\s+m[oó]v(?:eis|el))?)\s*((?:\d+\s*(?:,|e|\/|ou)?\s*(?:mm\s*)?)+)/gi;
   function postLLMCheck(text, g) {
     const out = [], t = String(text || '');
+    if (g && g.stopRiskGate === 'FAIL' && /dentro d[oe]s? (?:o )?limites?|dentro do risco|risco (?:aceit[aá]vel|controlado|aprovado)|stop (?:aceit[aá]vel|adequado)|abaixo do limite/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz que o stop esta dentro do limite mas STOP_RISK_GATE=FAIL (downside ' + g.downsidePct + '% > ' + g.maxDownsidePct + '%)' });
+    if (g && g.stopRiskGate === 'PASS' && /acima do limite|excede o limite|fora do limite de risco/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz que o stop excede o limite mas STOP_RISK_GATE=PASS' });
     const pv = { 9: g.priceVsMm9, 21: g.priceVsMm21, 50: g.priceVsMm50, 200: g.priceVsMm200 };
     let m; MM_RE.lastIndex = 0;
     while ((m = MM_RE.exec(t)) !== null) {
@@ -1416,7 +1429,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, riskDomainOf, stopRiskGate, MAX_DOWNSIDE_PCT, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -3158,7 +3171,7 @@ function buildAnalyzePrompt(ticker, quote, manualPrice, indicators, fundamentals
     + "- TECNICO: indicadores tecnicos (tendencia, medias, RSI, MACD, Bollinger, volume)\n"
     + "- PRICE ACTION: padroes de preco, VWAP, Smart Money (com ressalva de ser indireto), candles\n"
     + "- FUNDAMENTOS: nao rotule margem como critica sem benchmark; avalie conforme o MODELO e a COBERTURA informados no bloco de dados. NAO exija P/L, DY ou ROA de toda empresa (para LOCADORA priorize DL/EBITDA, ROIC, EBITDA, margens, crescimento, fluxo de caixa; DY ausente NAO e dado incompleto). Se COBERTURA=INSUFFICIENT: v='AGUARDA' e r='Fundamentos insuficientes - score nao calculado'. PROIBIDO atribuir score/nota 50 por falta de dados. Dados marcados WEB_SEARCH sao nao verificados.\n"
-    + "- MACRO: "+(fctx && fctx.macro && fctx.macro.priorities ? "use a lista de MACRO SETORIAL (prioridade: "+fctx.macro.priorities.join(", ")+"). "+fctx.macro.dollarRule : "contexto macro (juros, cambio, Ibovespa, setor)")+"\n"
+    + "- MACRO: "+(fctx && fctx.macro && fctx.macro.priorities ? "use a lista de MACRO SETORIAL (prioridade: "+fctx.macro.priorities.join(", ")+"; SETOR separado do macro: "+(fctx.macro.sectorPriorities||[]).join(", ")+"). "+fctx.macro.dollarRule : "contexto macro (juros, cambio, Ibovespa, setor)")+"\n"
     + "- NOTICIAS: EXCLUSIVAMENTE fatos externos reais - resultados, dividendos, guidance, aquisicoes, mudanca de CEO, regulacao, rating. Use o bloco EVENT_INVESTIGATION quando existir (resultado oficial; nao o contradiga): cite os eventos INDIVIDUALMENTE com categoria, sem funde-los em um unico evento misto. SOMENTE se NAO houve gatilho de movimento atipico E nada foi encontrado: v='SEM_CATALISADOR'. Com gatilho acionado, SEM_CATALISADOR e PROIBIDO. PROIBIDO usar RSI, MFI, Smart Money, MACD ou qualquer indicador tecnico neste campo.\n"
     + "\nCAMPOS DO JSON:\n- prev[].d: numero de dias | prev[].c: confianca (0-100). NAO preencha prev[].a nem prev[].u (preenchidos pelo sistema).\n\nRetorne APENAS JSON:\n{\"ticker\":\""+ticker+"\",\"nome\":\"\",\"setor\":\"\",\"mercado\":\"\",\"preco\":\"\",\"variacao_hoje\":\"\",\"sinal\":\"COMPRA\",\"forca\":8,\"score\":75,\"confianca\":78,\"prazo_recomendado\":15,\"prev\":[{\"d\":7,\"c\":70},{\"d\":15,\"c\":62},{\"d\":30,\"c\":54}],\"sis\":{\"tec\":{\"v\":\"COMPRA\",\"s\":78,\"r\":\"\"},\"pa\":{\"v\":\"COMPRA\",\"s\":72,\"r\":\"\"},\"fun\":{\"v\":\"COMPRA\",\"s\":80,\"r\":\"\"},\"mac\":{\"v\":\"COMPRA\",\"s\":65,\"r\":\"\"},\"not\":{\"v\":\"COMPRA\",\"s\":70,\"r\":\"\"}},\"trav\":{\"rr\":true,\"vol\":true,\"rsi\":true,\"idx\":true,\"evt\":true,\"conc\":true,\"atr\":true},\"tec\":{\"tend\":\"\",\"rsi\":\"\",\"macd\":\"\",\"mm\":\"\",\"bol\":\"\",\"volume\":\"\",\"sup\":\"\",\"res\":\"\",\"candle\":\"\"},\"fun\":{\"pl\":\"\",\"roe\":\"\",\"mg\":\"\",\"dy\":\"\"},\"cen\":{\"oti\":{\"d\":\"\",\"p\":30},\"bas\":{\"d\":\"\",\"p\":50},\"pes\":{\"d\":\"\",\"p\":20}},\"cat\":[],\"ris\":[],\"ok\":true,\"just\":\"\",\"res\":\"\"}";
 }
@@ -3525,7 +3538,7 @@ async function analyze(tickerOverride) {
     const evBlock = ev.investigationRequired ? "\n--- EVENT_INVESTIGATION (oficial) ---\nGATILHO: "+ev.reasons.join("; ")+"\nESTADO="+ev.state+" | NET_EVENT_BIAS="+(ev.netEventBiasLabel||ev.impact||"n/d")+" (netEventBias "+(ev.netEventBias===null?"n/d":ev.netEventBias)+", pesos LOW=1 MEDIUM=2 HIGH=3 CRITICAL=4) | RELEVANCIA MAX="+(ev.relevance||"n/d")+" | buscas="+ev.searchesRun+"\nEVENTOS INDIVIDUAIS (nao os agregue em um unico evento; evento CRITICAL nao e anulado por evento menor de sinal oposto):\n"+ev.events.map(e=>"- ["+e.category+"] "+e.date+" | "+e.title+" | "+e.impact+"/"+e.relevance+" | confianca "+(e.confidence||"n/d")+" | "+e.summary+" ("+e.source_url+")").join("\n")+"\n" : "";
     const activeBlock = (ev.persistence && ev.persistence.activeCount) ? "\n--- EVENTOS_ATIVOS (memoria; "+ev.persistence.activeCount+" ativo(s), "+ev.persistence.fromMemory+" por persistencia) ---\n"+ev.events.map(e=>"- ["+e.relevance+"/"+e.impact+"] "+e.title+" ("+e.date+") ativo ate "+e.eventValidUntil+" | decay "+e.eventDecay).join("\n")+"\nNAO escreva SEM_CATALISADOR enquanto houver evento ativo; um retorno pequeno hoje NAO invalida evento material recente.\n" : "";
     const ledgerBlock = activeBlock + ((ev.riskLedger && ev.riskLedger.entries.length) ? "\n--- RISK_LEDGER (oficial; cada fator penalizado UMA vez) ---\n"+ev.riskLedger.entries.map(e=>"- "+e.riskFactorId+" | dominio="+e.domain+" | contabilizado em "+(e.penaltyBookedIn||"n/d")+" | peso "+e.penaltyWeight+" | confirmacoes de noticia "+e.newsConfirmations).join("\n")+"\nPROIBIDO penalizar de novo, em MACRO/NOTICIAS/FUNDAMENTOS, um fator ja listado aqui; noticia repetida so aumenta confianca/relevancia.\n" : "");
-    const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
+    const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- ["+(AtlasCore.riskDomainOf(i.factor)==="MACRO"?"MACRO":"SETOR")+"] "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
     const geoBlock = "\nGEOGRAFIA (oficial): operationalGeography="+geography.operationalGeography+" | foreignCurrencyDebtExposure="+geography.foreignCurrencyDebtExposure+" | foreignRevenueExposure="+geography.foreignRevenueExposure+"\n-> "+geography.text+" PROIBIDO dizer operacoes globais/receitas em multiplas moedas sem foreignRevenueExposure=EVIDENCED.\n";
     const extraFun = (fcov.integrityError ? "FUNDAMENTAL_INTEGRITY=DATA_INTEGRITY_ERROR: dados fundamentais rejeitados (FUNDAMENTAL_ENTITY_MISMATCH em "+fcov.integrityFields.join(", ")+"). NAO cite NENHUM numero fundamental (receita, EBITDA, lucro, ROE, ROIC, margens, divida); diga que os fundamentos estao invalidados por integridade de dados.\n" : "") + (fres.integrity.outliers ? "FUNDAMENTAL_FLAG_OUTLIER: "+fres.integrity.outliers+" metrica(s) fora da ordem de grandeza esperada foram excluidas ate revisao.\n" : "") + "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
     const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + ledgerBlock + extra, geometry, ticker);
@@ -6371,7 +6384,8 @@ async function fundamentalFallback(ticker, setor) {
 // Macro setorial (so para modelos com prioridades, ex.: LOCADORA). Itens sem URL/data sao descartados.
 async function sectorMacro(plan) {
   if (!plan || !plan.priorities) return [];
-  const p = "Use a ferramenta de busca web. Levante o estado ATUAL (data e fonte) destes fatores para o setor de locacao de veiculos no Brasil: "+plan.priorities.join("; ")+". Retorne APENAS JSON: {\"items\":[{\"factor\":\"\",\"value\":\"\",\"date\":\"AAAA-MM-DD\",\"source_url\":\"https://...\",\"direction\":\"FAVORAVEL|DESFAVORAVEL|NEUTRO\"}]}. Inclua SOMENTE itens com URL real e data; nao invente numeros.";
+  const list = plan.fetchList && plan.fetchList.length ? plan.fetchList : plan.priorities;
+  const p = "Use a ferramenta de busca web. Levante o estado ATUAL (data e fonte) destes fatores para o setor de locacao de veiculos no Brasil: "+list.join("; ")+". Retorne APENAS JSON: {\"items\":[{\"factor\":\"\",\"value\":\"\",\"date\":\"AAAA-MM-DD\",\"source_url\":\"https://...\",\"direction\":\"FAVORAVEL|DESFAVORAVEL|NEUTRO\"}]}. Inclua SOMENTE itens com URL real e data; nao invente numeros.";
   try { const j = await callClaudeWebJson(p); return (Array.isArray(j.items)?j.items:[]).filter(i => i && i.factor && i.value && /^https?:\/\//.test(String(i.source_url||"")) && i.date).slice(0, 9); }
   catch(e) { console.warn("[ATLAS][MACRO] falhou:", e.message); return []; }
 }
