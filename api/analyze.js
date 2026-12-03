@@ -23,7 +23,7 @@ export default async function handler(req, res) {
       },
       body: JSON.stringify({
         model: "claude-haiku-4-5-20251001",
-        max_tokens: web ? 3000 : (raw ? 800 : 2000),
+        max_tokens: web ? 4500 : (raw ? 800 : 2000),
         messages: [{ role: "user", content: prompt }],
         // busca web real (investigacao de eventos e fallback fundamental). Requer web search habilitado na org Anthropic.
         ...(web ? { tools: [{ type: "web_search_20250305", name: "web_search", max_uses: 6 }] } : {}),
