@@ -403,7 +403,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
 /* ATLAS-ENGINE-BEGIN */
 (function (root) {
   'use strict';
-  const ENGINE_SCHEMA_VERSION = '1.8.0';
+  const ENGINE_SCHEMA_VERSION = '1.9.0';
   const ANALYSIS_SCHEMA_VERSION = 2;
   const RR_TOL = 0.02;            // tolerancia R/R
   const PCT_TOL = 0.10;           // tolerancia upside/downside (pontos percentuais)
@@ -634,6 +634,25 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   function activeEventsFor(store, ticker, todayISO) {
     return ((store || {})[String(ticker || '').toUpperCase()] || []).filter(e => isEventActive(e, todayISO)).map(e => Object.assign({}, e, { ageSessions: eventAgeSessions(e.date, todayISO), eventDecay: eventDecay(e.date, e.relevance, todayISO), persisted: e.detectedAt !== todayISO || eventAgeSessions(e.date, todayISO) > 0 }));
   }
+  // GATILHO POR JANELA: o movimento atipico de qualquer pregao dentro da janela de persistencia (ultimos `sessions` pregoes, incl. hoje) tambem dispara a DESCOBERTA.
+  // Evita o caso: evento/queda de 01-02/12 nunca gravado (ledger inexistente ou de outro dispositivo) e hoje +1,23% => 'sem catalisador'.
+  function recentEventTrigger(bars, price, todayISO, sessions) {
+    sessions = sessions || 3; const p = num(price), ser = (bars || []).map(b => ({ d: b && b.date, c: num(b && b.close) })).filter(b => b.d && b.c !== null);
+    if (p !== null && todayISO) { if (ser.length && ser[ser.length - 1].d === todayISO) ser[ser.length - 1] = { d: todayISO, c: p }; else ser.push({ d: todayISO, c: p }); }
+    const hits = [];
+    for (let j = 1; j < ser.length; j++) {
+      const age = eventAgeSessions(ser[j].d, todayISO); if (age === null || age < 0 || age >= sessions) continue;
+      const r1 = (ser[j].c / ser[j - 1].c - 1) * 100, r2 = j >= 2 ? (ser[j].c / ser[j - 2].c - 1) * 100 : null, t = eventTrigger(r1, r2);
+      if (t.triggered) hits.push({ date: ser[j].d, ageSessions: age, return1d: Math.round(r1 * 100) / 100, return2d: r2 === null ? null : Math.round(r2 * 100) / 100, reasons: t.reasons });
+    }
+    const worst = hits.slice().sort((a, b) => Math.abs(b.return1d) - Math.abs(a.return1d))[0] || null;
+    return { triggered: hits.length > 0, evaluable: ser.length >= 2, sessions: hits, return1d: worst ? worst.return1d : null, return2d: worst ? worst.return2d : null, eventDate: worst ? worst.date : null, reasons: hits.map(h => h.date + ': ' + h.reasons.join('; ')), windowSessions: sessions };
+  }
+  // une ledgers (local + servidor): uniao por id; invalidacao e detectedAt mais antigo prevalecem
+  function mergeEventStores(a, b) {
+    const out = {}; [a || {}, b || {}].forEach(st => Object.keys(st).forEach(t => { const T = t.toUpperCase(); out[T] = out[T] || []; (st[t] || []).forEach(e => {
+      const i = out[T].findIndex(x => x.id === e.id); if (i < 0) out[T].push(e); else { const x = out[T][i]; out[T][i] = Object.assign({}, x, e, { detectedAt: (x.detectedAt && e.detectedAt) ? (x.detectedAt < e.detectedAt ? x.detectedAt : e.detectedAt) : (x.detectedAt || e.detectedAt), invalidated: !!(x.invalidated || e.invalidated), invalidatedBy: x.invalidatedBy || e.invalidatedBy }); } }); })); return out;
+  }
   // une o resultado da investigacao do dia com os eventos ativos (memoria). Com evento ativo NUNCA e SEM_CATALISADOR, mesmo sem gatilho hoje.
   function composeEventResult(ev, active, trig) {
     const base = ev || normalizeEventResult(null, trig); if (!active || !active.length) return base;
@@ -735,7 +754,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // MIN_WEIGHTED_COVERAGE = 50 (PROVISORIO, decisao de projeto): so ha score se pelo menos METADE do modelo estiver coberta por dado verificado (RI/CVM/B3).
   // Consequencia deliberada: dado 100% secundario (peso 0,4) tem teto de 40% e NUNCA gera score; 43% (ex.: 1 grupo primario + 5 secundarios) tambem nao.
   const MIN_WEIGHTED_COVERAGE = 50, WEIGHTED_COVERAGE_MIN = MIN_WEIGHTED_COVERAGE;
-  function fundamentalCoverage(fun, model, fields) {
+  function fundamentalCoverage(fun, model, fields, integrity) {
     const m = FUND_MODELS[model] || FUND_MODELS.DEFAULT, f = fun || {};
     const q = (k) => { if (!fields) return 1; if (fields[k]) return STATUS_WEIGHT[fields[k].status] || 0; for (const ck in LEGACY_ALIASES) if (LEGACY_ALIASES[ck].indexOf(k) >= 0 && fields[ck]) return STATUS_WEIGHT[fields[ck].status] || 0; return 0; };
     const missing = [], have = []; let wsum = 0, primaryGroups = 0;
@@ -743,12 +762,15 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const pct = Math.round(have.length / m.groups.length * 100), wpct = Math.round(wsum / m.groups.length * 100);
     const status = pct >= 80 ? 'COMPLETE' : pct >= 50 ? 'PARTIAL' : 'INSUFFICIENT';
     const dataQuality = !have.length ? 'NONE' : primaryGroups === have.length ? 'VERIFIED_PRIMARY' : primaryGroups === 0 ? 'SECONDARY_UNVERIFIED' : 'MIXED';
-    const scoreAllowed = fields ? wpct >= MIN_WEIGHTED_COVERAGE : status !== 'INSUFFICIENT';
-    return { model, status, coveragePct: pct, rawCoveragePct: pct, weightedCoveragePct: wpct, governingCoverage: fields ? 'WEIGHTED' : 'RAW_LEGACY', weightedCoverageMin: MIN_WEIGHTED_COVERAGE, minWeightedCoverage: MIN_WEIGHTED_COVERAGE, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed, fundamentalVote: scoreAllowed ? null : 'INSUFFICIENT_DATA' };
+    const blocked = !!(integrity && integrity.blocking);
+    const scoreAllowed = !blocked && (fields ? wpct >= MIN_WEIGHTED_COVERAGE : status !== 'INSUFFICIENT');
+    return { model, status, coveragePct: pct, rawCoveragePct: pct, weightedCoveragePct: wpct, governingCoverage: fields ? 'WEIGHTED' : 'RAW_LEGACY', weightedCoverageMin: MIN_WEIGHTED_COVERAGE, minWeightedCoverage: MIN_WEIGHTED_COVERAGE, dataQuality, groupsAvailable: have, groupsMissing: missing, scoreAllowed, integrityError: blocked, integrityFields: blocked ? integrity.unresolved : [], fundamentalVote: scoreAllowed ? null : (blocked ? 'DATA_INTEGRITY_ERROR' : 'INSUFFICIENT_DATA') };
   }
   // Entrada do modulo FUNDAMENTOS em sis. Score nao calculado => voto INSUFFICIENT_DATA, s=null, UI 'N/A' (nunca 50, nunca AGUARDA por default).
   function fundamentalSis(cov, score, llmFun) {
     const f = llmFun || {};
+    if (cov && cov.integrityError) return { v: 'DATA_INTEGRITY_ERROR', s: null, display: 'DATA_INTEGRITY_ERROR', ui: 'N/A', excludedFromConsensus: true,
+      r: 'FUNDAMENTAL_ENTITY_MISMATCH: dados fundamentais rejeitados por emissor/escopo/periodo incompativeis (' + cov.integrityFields.join(', ') + ') e sem substituto verificado; score invalidado (nunca calculado sobre dado associado ao emissor errado).' };
     if (!cov || !cov.scoreAllowed || num(score) === null) {
       return { v: 'INSUFFICIENT_DATA', s: null, display: 'DADOS_INSUFICIENTES', ui: 'N/A', excludedFromConsensus: true,
         r: 'Fundamentos INSUFICIENTES (cobertura ponderada ' + (cov ? cov.weightedCoveragePct : 'n/d') + '% < ' + WEIGHTED_COVERAGE_MIN + '%; bruta ' + (cov ? cov.rawCoveragePct : 'n/d') + '%, modelo ' + (cov ? cov.model : 'n/d') + ') - score nao calculado; modulo excluido do consenso. Ausentes/nao verificados: ' + ((cov && cov.groupsMissing) || []).join(', ') };
@@ -757,7 +779,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
   // consenso: modulos INSUFFICIENT_DATA ficam FORA do denominador (regra explicita de dado ausente), e sao listados.
   function consensusCount(sis, sig) {
-    const ks = Object.keys(sis || {}), excl = ks.filter(k => sis[k] && (sis[k].v === 'INSUFFICIENT_DATA' || sis[k].excludedFromConsensus)), valid = ks.filter(k => excl.indexOf(k) < 0);
+    const ks = Object.keys(sis || {}), excl = ks.filter(k => sis[k] && (sis[k].v === 'INSUFFICIENT_DATA' || sis[k].v === 'DATA_INTEGRITY_ERROR' || sis[k].excludedFromConsensus)), valid = ks.filter(k => excl.indexOf(k) < 0);
     const agree = valid.filter(k => sis[k] && sis[k].v === sig).length;
     return { agree, valid: valid.length, excluded: excl, text: agree + '/' + valid.length + (excl.length ? ' (' + excl.length + ' modulo sem dados: ' + excl.join(', ') + ')' : '') };
   }
@@ -783,7 +805,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   // prioridade da fonte (menor = vence): CVM/RI > B3 > fonte secundaria > consenso > web generica/API. Vale para valor E proveniencia.
   const SOURCE_RANK = { CVM: 1, RI: 1, DERIVED: 1, B3: 2, WEB_SECONDARY: 3, API: 3, CONSENSUS: 4, WEB_GENERIC: 5, UNKNOWN: 5 };
   const srcRank = (f) => (f && SOURCE_RANK[f.sourceType] !== undefined) ? SOURCE_RANK[f.sourceType] : 5;
-  const STATUS_WEIGHT = { VERIFIED_PRIMARY: 1, DERIVED_FROM_PRIMARY: 1, SECONDARY_UNVERIFIED: 0.4, DERIVED_UNVERIFIED: 0.4 };
+  // SOURCE_VERIFIED_ONLY = fonte primaria MAS emissor/escopo/periodo/unidade nao confirmados (peso de dado nao verificado). ENTITY_MISMATCH e OUTLIER_REVIEW = rejeitados (peso 0).
+  const STATUS_WEIGHT = { VERIFIED_PRIMARY: 1, DERIVED_FROM_PRIMARY: 1, SECONDARY_UNVERIFIED: 0.4, DERIVED_UNVERIFIED: 0.4, SOURCE_VERIFIED_ONLY: 0.4 };
   const LEGACY_ALIASES = { revenue: ['receita_liquida'], netIncome: ['lucro_liquido'], marginNetConsolidated: ['margem_liquida'], marginEbitdaConsolidated: ['margem_ebitda'], netDebt: ['divida_liquida'], netDebtEbitda: ['divida_liquida_ebitda'],
     revenueGrowthYoy: ['crescimento_receita_yoy'], freeCashFlow: ['fluxo_caixa'], evEbitda: ['ev_ebitda'], pe: ['pl'], pb: ['pvp'], debtToEquity: ['divida_pl'], revenueGrowth: ['crescimento_receita'], dividendYield: ['dy'] };
   // campo -> unidade padrao (dinheiro em R$ milhoes)
@@ -816,6 +839,50 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const status = v === null ? 'MISSING' : (PRIMARY_TYPES.indexOf(st) >= 0 && period && source) ? 'VERIFIED_PRIMARY' : 'SECONDARY_UNVERIFIED';
     return { value: v, metric: o.metric || null, segment: o.segment || null, unit: o.unit || null, period, source, sourceType: st, denominator: o.denominator ? String(o.denominator) : null, verified: status === 'VERIFIED_PRIMARY', status };
   }
+  // ---------- ENTITY INTEGRITY: SOURCE_VERIFIED (fonte primaria) != ENTITY_VERIFIED (emissor/ticker/cnpj) != METRIC_VERIFIED (escopo/segmento/unidade/periodo) ----------
+  // Registro SO com emissores cujo CNPJ/nome foi conferido em documento da propria companhia. Fora do registro a identidade so se confirma por ticker/CNPJ informados no documento.
+  const ISSUER_REGISTRY = { MOVI3: { names: ['movida participacoes'], cnpj: '21314559000166', cvmCode: '23282' } };
+  const stripAcc = (s) => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9 ]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const digits = (s) => String(s || '').replace(/\D+/g, '');
+  const normUnit = (u) => { if (u === null || u === undefined) return null; if (String(u).trim() === '%') return '%'; const s = stripAcc(u); if (!s) return null; if (/^r ?\$? ?(mi|milhoes|milhao|mm)$|^(mi|mm)$|milhoes/.test(s) || s === 'r mi') return 'R$ mi'; if (/mil\b|milhares/.test(s)) return 'R$ mil'; if (/bilh/.test(s)) return 'R$ bi'; if (String(u).trim() === '%' || /percent/.test(s)) return '%'; if (/^x$|vezes/.test(s)) return 'x'; return String(u).trim(); };
+  // '3T26', '3T26 LTM', '3Q26', 'Q3 2026', '3T2026' => { base:'3T26', ltm:true|false }; anual 'FY2025'/'2025' => 'FY25'
+  function normPeriod(p) {
+    const s = String(p || '').toUpperCase(); if (!s) return null; const ltm = /LTM|12M|UDM|TTM/.test(s); let m;
+    if ((m = /(\d)\s*[TQ]\s*(\d{2,4})/.exec(s)) || (m = /[TQ]\s*(\d)\s*[\/ -]?\s*(\d{2,4})/.exec(s))) return { base: m[1] + 'T' + String(m[2]).slice(-2), ltm };
+    if ((m = /(?:FY|ANO)?\s*(20\d{2})/.exec(s))) return { base: 'FY' + m[1].slice(-2), ltm };
+    return { base: s.trim(), ltm };
+  }
+  function fundEntity(x, top) {
+    top = top || {}; const g = (k) => (x && x[k] !== undefined && x[k] !== null && x[k] !== '') ? x[k] : (top[k] !== undefined && top[k] !== '' ? top[k] : null);
+    const scope = g('scope') ? String(g('scope')).toUpperCase() : null;
+    return { issuerIdentity: g('issuer'), ticker: g('ticker') ? String(g('ticker')).toUpperCase().replace(/\.SA$/, '') : null, cnpj: g('cnpj'), period: (x && x.period) || null, scope: (scope === 'CONSOLIDATED' || scope === 'SEGMENT') ? scope : (scope ? 'UNKNOWN' : null), segment: g('segment') ? String(g('segment')).toUpperCase() : null, unit: normUnit((x && x.unit) || null), sourceDocumentId: g('document') };
+  }
+  const FLOW_KEYS = ['revenue', 'ebitda', 'ebit'];
+  // avalia UMA metrica candidata contra o emissor/periodo pedidos. Retorna o campo anotado (status pode virar ENTITY_MISMATCH / SOURCE_VERIFIED_ONLY).
+  function assessEntity(k, f, req, refPeriod) {
+    if (!f || f.value === null || f.value === undefined) return f; const e = f.entity || {}, mism = [], unver = [], meta = FUND_META[k], expScope = (meta && meta[1] !== 'CONSOLIDATED') ? 'SEGMENT' : 'CONSOLIDATED';
+    const sourceOk = f.status === 'VERIFIED_PRIMARY'; let pos = 0;
+    if (e.ticker) { if (e.ticker === req.ticker) pos++; else mism.push({ code: 'TICKER', expected: req.ticker, found: e.ticker }); }
+    if (e.cnpj && req.cnpj) { if (digits(e.cnpj) === digits(req.cnpj)) pos++; else mism.push({ code: 'CNPJ', expected: req.cnpj, found: e.cnpj }); }
+    if (e.issuerIdentity && req.names && req.names.length) { const n = stripAcc(e.issuerIdentity); if (req.names.some(x => n.indexOf(x) >= 0)) pos++; else mism.push({ code: 'ISSUER', expected: req.names[0], found: e.issuerIdentity }); }
+    if (!pos && !mism.length) unver.push('identidade (ticker/CNPJ/emissor nao informados)');
+    if (e.scope === 'UNKNOWN') unver.push('escopo desconhecido'); else if (!e.scope) unver.push('escopo nao informado'); else if (e.scope !== expScope) mism.push({ code: 'SCOPE', expected: expScope, found: e.scope + (e.segment ? ' ' + e.segment : '') });
+    if (expScope === 'SEGMENT' && meta && e.segment && e.segment !== meta[1]) mism.push({ code: 'SEGMENT', expected: meta[1], found: e.segment });
+    const pf = normPeriod(f.period);
+    if (refPeriod && pf && pf.base !== refPeriod) mism.push({ code: 'PERIOD', expected: refPeriod, found: f.period });
+    const cu = FUND_CANON[k]; if (!e.unit) unver.push('unidade nao informada'); else if (cu && e.unit !== cu) unver.push('unidade ' + e.unit + ' != ' + cu);
+    const out = Object.assign({}, f, { sourceVerified: sourceOk, entityVerified: mism.length === 0 && pos > 0, metricVerified: mism.length === 0 && !unver.some(u => /escopo|unidade/.test(u)), entityIssues: mism, unverifiedReasons: unver });
+    if (mism.length) { out.status = 'ENTITY_MISMATCH'; out.verified = false; out.rejectedValue = f.value; }
+    else if (sourceOk && out.entityVerified && out.metricVerified) { out.status = 'VERIFIED_PRIMARY'; out.verified = true; }
+    else if (sourceOk) { out.status = 'SOURCE_VERIFIED_ONLY'; out.verified = false; }
+    return out;
+  }
+  const OUTLIER_BAND = [1 / 3, 3]; // "extremo": fora de 3x para cima ou para baixo vs referencia independente; sem evento societario justificavel => FLAG_OUTLIER
+  function flagOutlier(k, f, priors) {
+    const pr = priors && priors[k]; if (!pr || FLOW_KEYS.indexOf(k) < 0 || !f || f.value === null || f.unit !== 'R$ mi' || f.status === 'ENTITY_MISMATCH') return null;
+    const per = normPeriod(f.period), ref = per && per.ltm ? num(pr.ttm) : num(pr.quarterly); if (ref === null || ref <= 0 || f.value <= 0) return null;
+    const ratio = f.value / ref; return (ratio < OUTLIER_BAND[0] || ratio > OUTLIER_BAND[1]) ? { code: 'FLAG_OUTLIER', field: k, value: f.value, reference: ref, referenceSource: pr.source || null, ratio: Math.round(ratio * 1000) / 1000, detail: 'ordem de grandeza incompativel com a referencia independente (banda ' + OUTLIER_BAND[0].toFixed(2) + 'x-' + OUTLIER_BAND[1] + 'x); nao e corrigido automaticamente: exige revisao' } : null;
+  }
   function fundFromLegacyApi(fun) {
     const out = {}; if (!fun) return out;
     Object.keys(LEGACY_API_MAP).forEach(k => { if (num(fun[k]) !== null) { const ck = LEGACY_API_MAP[k]; out[ck] = fundField(fun[k], { unit: FUND_CANON[ck], period: null, source: fun.fonte || 'API', sourceType: 'API', denominator: API_DENOM[ck] || 'base nao informada pela API (trailing, nao verificada)' }); } });
@@ -823,12 +890,15 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
   // raw.fields = { nome: { value, unit, period, source_url } }
   function fundFromWeb(raw) {
-    const out = {}, f = raw && raw.fields; if (!f || typeof f !== 'object') return out;
+    const out = {}, f = raw && raw.fields; if (!f || typeof f !== 'object') return out; const top = (raw && raw.entity) || {};
     const src = Object.assign({}, f); Object.keys(PUBLIC_FIELD_NAMES).forEach(pk => { if (src[pk] && !src[PUBLIC_FIELD_NAMES[pk]]) src[PUBLIC_FIELD_NAMES[pk]] = src[pk]; });
     Object.keys(FUND_CANON).forEach(k => {
       const x = src[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url), m = FUND_META[k] || [null, 'CONSOLIDATED', null];
       const fld = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_GENERIC' : st, denominator: x.denominator || m[2], metric: m[0], segment: m[1] });
-      if (x.segment && String(x.segment).toUpperCase() !== m[1]) { fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; fld.claimedSegment = String(x.segment).toUpperCase(); } // ex.: valor do RAC informado como consolidado
+      fld.entity = fundEntity(x, top);
+      const expScope = m[1] !== 'CONSOLIDATED' ? 'SEGMENT' : 'CONSOLIDATED';
+      if (fld.entity.scope && fld.entity.scope !== expScope) { fld.status = 'ENTITY_MISMATCH'; fld.verified = false; fld.rejectedValue = fld.value; fld.entityIssues = [{ code: 'SCOPE', expected: expScope, found: fld.entity.scope + (fld.entity.segment ? ' ' + fld.entity.segment : '') }]; } // ex.: receita de SEGMENTO apresentada como consolidada
+      else if (!fld.entity.scope && x.segment && String(x.segment).toUpperCase() !== m[1]) { fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; fld.claimedSegment = String(x.segment).toUpperCase(); } // ex.: valor do RAC informado como consolidado
       out[k] = fld;
     });
     if (f.rentalEbitdaMargin && num(f.rentalEbitdaMargin.value) !== null) { // nome ambiguo (RAC? GTF? total?): guardado SEM uso, nunca promovido
@@ -840,14 +910,27 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   const usableField = (f) => !!f && f.value !== null && (STATUS_WEIGHT[f.status] || 0) > 0;
   const fundClose = (a, b) => Math.abs(a - b) <= Math.max(0.05 * Math.max(Math.abs(a), Math.abs(b)), 0.3);
   // sets em ordem de prioridade (ex.: [primarias, web, api]). Primaria vence sempre (PRIMARY_SOURCE_WINS); secundarias em conflito sao EXCLUIDAS.
-  function resolveFundamentals(sets) {
-    const out = {}, conflicts = [], errors = [], names = {};
+  // opts.requested = { ticker, cnpj, names, period } liga a ENTITY INTEGRITY (emissor/ticker/cnpj/periodo/escopo/unidade); opts.priors = referencias independentes p/ FLAG_OUTLIER.
+  // Sem opts.requested a checagem de entidade NAO e aplicada (modo legado/testes unitarios): o front SEMPRE passa requested.
+  function resolveFundamentals(sets, opts) {
+    const out = {}, conflicts = [], errors = [], names = {}; opts = opts || {}; const req = opts.requested || null; let refPeriod = null, rejected = {};
+    if (req) {
+      const T = String(req.ticker || '').toUpperCase().replace(/\.SA$/, ''), reg = ISSUER_REGISTRY[T] || {}, R = { ticker: T, cnpj: req.cnpj || reg.cnpj || null, names: (req.names && req.names.length ? req.names : (reg.names || [])).map(stripAcc) };
+      const pre = (sets || []).map(s => { const o2 = {}; Object.keys(s || {}).forEach(k => { o2[k] = (s[k] && s[k].entity) ? assessEntity(k, s[k], R, null) : s[k]; }); return o2; });
+      const cnt = {}; pre.forEach(s => Object.keys(s).forEach(k => { const f = s[k]; if (f && f.sourceVerified !== undefined && f.entityVerified && f.status !== 'ENTITY_MISMATCH' && f.period) { const b = normPeriod(f.period); if (b && !b.base.startsWith('FY')) cnt[b.base] = (cnt[b.base] || 0) + 1; } }));
+      refPeriod = req.period ? normPeriod(req.period).base : (Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a] || (b > a ? 1 : -1))[0] || null);
+      sets = (sets || []).map(s => { const o2 = {}; Object.keys(s || {}).forEach(k => { const f = s[k]; if (!f || f.value === null || f.value === undefined) { o2[k] = f; return; } let a = f.entity ? assessEntity(k, f, R, refPeriod) : (f.status === 'VERIFIED_PRIMARY' ? Object.assign({}, f, { status: 'SOURCE_VERIFIED_ONLY', verified: false, sourceVerified: true, entityVerified: false, metricVerified: false, unverifiedReasons: ['sem metadados de entidade (emissor/escopo/unidade)'] }) : f);
+        const ol = flagOutlier(k, a, opts.priors); if (ol) { errors.push(ol); a = Object.assign({}, a, { status: 'OUTLIER_REVIEW', verified: false, rejectedValue: a.value }); }
+        if (a.status === 'ENTITY_MISMATCH') errors.push({ code: 'FUNDAMENTAL_ENTITY_MISMATCH', field: k, value: a.rejectedValue, period: f.period, source: f.source, issues: a.entityIssues });
+        o2[k] = a; }); return o2; });
+    }
     (sets || []).forEach(s => Object.keys(s || {}).forEach(k => { names[k] = 1; }));
     Object.keys(names).forEach(k => {
       const all = sets.map(s => s && s[k]).filter(f => f && f.value !== null);
       all.filter(f => f.status === 'SEGMENT_AMBIGUOUS').forEach(f => errors.push({ code: 'SEGMENT_AMBIGUOUS', field: k, claimedSegment: f.claimedSegment || f.segment, expectedSegment: (FUND_META[k] || [])[1] || null, value: f.value, detail: 'segmento incerto/divergente: valor NAO usado' }));
-      const cands = all.filter(f => f.status !== 'SEGMENT_AMBIGUOUS');
-      if (!cands.length) return;
+      const rej = all.filter(f => f.status === 'ENTITY_MISMATCH' || f.status === 'OUTLIER_REVIEW'); if (rej.length) rejected[k] = rej;
+      const cands = all.filter(f => f.status !== 'SEGMENT_AMBIGUOUS' && f.status !== 'ENTITY_MISMATCH' && f.status !== 'OUTLIER_REVIEW');
+      if (!cands.length) { if (rej.length) out[k] = Object.assign({}, rej[0], { value: null }); return; } // so rejeitados: o valor NAO circula (rejectedValue fica so no registro)
       const byRank = cands.slice().sort((a, b) => srcRank(a) - srcRank(b));
       const prim = byRank.filter(f => f.status === 'VERIFIED_PRIMARY');
       if (prim.length) {
@@ -879,7 +962,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     });
     const flat = {};
     Object.keys(out).forEach(k => { const f = out[k]; if (usableField(f)) { flat[k] = f.value; (LEGACY_ALIASES[k] || []).forEach(a => { if (flat[a] === undefined) flat[a] = f.value; }); } });
-    return { fields: out, conflicts, errors, flat };
+    // integridade: mismatch de entidade SEM substituto valido para a mesma metrica => modulo FUNDAMENTOS invalido (DATA_INTEGRITY_ERROR)
+    const mm = errors.filter(e => e.code === 'FUNDAMENTAL_ENTITY_MISMATCH'), unresolved = mm.filter(e => !usableField(out[e.field]));
+    return { fields: out, conflicts, errors, flat, referencePeriod: refPeriod, rejected, integrity: { entityMismatch: mm.length, unresolved: unresolved.map(e => e.field), blocking: unresolved.length > 0, outliers: errors.filter(e => e.code === 'FLAG_OUTLIER').length } };
   }
   // score deterministico ponderado pela verificacao (primario 1,0 / secundario 0,4). Limiares PROVISORIOS. null sem componentes.
   function scoreFundamentals(fields, model) {
@@ -1331,7 +1416,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -3405,19 +3490,28 @@ async function analyze(tickerOverride) {
     // v1.3: eventos + fundamentos validados contra fonte primaria + geografia + macro setorial, antes do LLM
     const todayISO = new Date().toISOString().slice(0, 10);
     const rets = AtlasCore.returnsFromBars(indicators?.historico_recente, quote?.price, todayISO);
-    const trig = AtlasCore.eventTrigger(rets.return1d, rets.return2d);
+    const trigToday = AtlasCore.eventTrigger(rets.return1d, rets.return2d);
+    // gatilho = DESCOBERTA, avaliado sobre a JANELA de persistencia (3 pregoes), nao so hoje; ledger sincronizado com o servidor (outro dispositivo/cache limpo)
+    const trigW = AtlasCore.recentEventTrigger(indicators?.historico_recente, quote?.price, todayISO, 3);
+    const evStore0 = await syncActiveEvents(ticker);
+    const activeNow = AtlasCore.activeEventsFor(evStore0, ticker, todayISO);
+    const needInv = trigToday.triggered || (trigW.triggered && activeNow.length === 0);
+    const trig = trigToday.triggered ? trigToday : (trigW.triggered ? Object.assign({}, trigW, { triggered: true }) : trigToday);
     const fmodel = AtlasCore.fundamentalModelFor({ ticker, setor: fundamentals?.setor, industria: fundamentals?.industria });
     const [evRaw, fb] = await Promise.all([
-      trig.triggered ? investigateEvent(ticker, fundamentals?.setor, trig) : Promise.resolve(null),
+      needInv ? investigateEvent(ticker, fundamentals?.setor, trig) : Promise.resolve(null),
       fundamentalFallback(ticker, fundamentals?.setor) // sempre: a API de multiplos nao e fonte de verdade (ex.: MOVI3 ROE 32% x RI 14,7%)
     ]);
     // gatilho = DESCOBERTA; o evento descoberto entra no ledger (activeEvents) e continua ativo pela janela de persistencia (CRITICAL 3 / HIGH 2 / MEDIUM 1 / LOW 1 pregoes)
-    const evNew = AtlasCore.normalizeEventResult(evRaw, trig);
-    const evStore = AtlasCore.updateActiveEvents(loadActiveEvents(), ticker, evNew.events, todayISO); saveActiveEvents(evStore);
-    const ev = AtlasCore.composeEventResult(evNew, AtlasCore.activeEventsFor(evStore, ticker, todayISO), trig);
+    const evNew = AtlasCore.normalizeEventResult(evRaw, needInv ? trig : trigToday);
+    const evStore = AtlasCore.updateActiveEvents(evStore0, ticker, evNew.events, todayISO); saveActiveEvents(evStore); pushActiveEvents(evStore, ticker);
+    const ev = AtlasCore.composeEventResult(evNew, AtlasCore.activeEventsFor(evStore, ticker, todayISO), needInv ? trig : trigToday);
     geometry.activeEventCount = (ev.events || []).length;
-    const fres = AtlasCore.resolveFundamentals([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)]); // primaria > web > API
-    const fcov = AtlasCore.fundamentalCoverage(fres.flat, fmodel, fres.fields);
+    // ENTITY INTEGRITY: so e VERIFIED_PRIMARY o dado de fonte primaria + emissor/ticker/CNPJ corretos + periodo da analise + escopo + unidade; referencias independentes p/ FLAG_OUTLIER
+    const fhist = loadFundHistory(ticker), fpriors = buildFundPriors(fundamentals, fhist);
+    const fres = AtlasCore.resolveFundamentals([...(fb ? fb.sets : []), AtlasCore.fundFromLegacyApi(fundamentals)], { requested: { ticker, names: [], cnpj: null }, priors: fpriors });
+    saveFundHistory(ticker, fres);
+    const fcov = AtlasCore.fundamentalCoverage(fres.flat, fmodel, fres.fields, fres.integrity);
     const fscore = fcov.scoreAllowed ? AtlasCore.scoreFundamentals(fres.fields, fmodel) : { score: null, components: [] };
     const geography = AtlasCore.classifyGeography(fb && fb.geography);
     geometry.geography = geography; // usado pelo post-check do texto do LLM
@@ -3433,10 +3527,10 @@ async function analyze(tickerOverride) {
     const ledgerBlock = activeBlock + ((ev.riskLedger && ev.riskLedger.entries.length) ? "\n--- RISK_LEDGER (oficial; cada fator penalizado UMA vez) ---\n"+ev.riskLedger.entries.map(e=>"- "+e.riskFactorId+" | dominio="+e.domain+" | contabilizado em "+(e.penaltyBookedIn||"n/d")+" | peso "+e.penaltyWeight+" | confirmacoes de noticia "+e.newsConfirmations).join("\n")+"\nPROIBIDO penalizar de novo, em MACRO/NOTICIAS/FUNDAMENTOS, um fator ja listado aqui; noticia repetida so aumenta confianca/relevancia.\n" : "");
     const macroBlock = macro.priorities ? "\n--- "+macro.text+"\n"+(macroItems.length ? macroItems.map(i=>"- "+i.factor+": "+i.value+" ("+i.date+", "+i.direction+") "+i.source_url).join("\n") : "(dados setoriais nao obtidos: NAO invente valores; cite apenas o que consta acima)")+"\n" : "";
     const geoBlock = "\nGEOGRAFIA (oficial): operationalGeography="+geography.operationalGeography+" | foreignCurrencyDebtExposure="+geography.foreignCurrencyDebtExposure+" | foreignRevenueExposure="+geography.foreignRevenueExposure+"\n-> "+geography.text+" PROIBIDO dizer operacoes globais/receitas em multiplas moedas sem foreignRevenueExposure=EVIDENCED.\n";
-    const extraFun = "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
+    const extraFun = (fcov.integrityError ? "FUNDAMENTAL_INTEGRITY=DATA_INTEGRITY_ERROR: dados fundamentais rejeitados (FUNDAMENTAL_ENTITY_MISMATCH em "+fcov.integrityFields.join(", ")+"). NAO cite NENHUM numero fundamental (receita, EBITDA, lucro, ROE, ROIC, margens, divida); diga que os fundamentos estao invalidados por integridade de dados.\n" : "") + (fres.integrity.outliers ? "FUNDAMENTAL_FLAG_OUTLIER: "+fres.integrity.outliers+" metrica(s) fora da ordem de grandeza esperada foram excluidas ate revisao.\n" : "") + "FUNDAMENTAL_SCORE="+(fscore.score===null?"null (insuficiente)":fscore.score)+" (oficial, ponderado: dado verificado de RI/CVM/B3 pesa mais que secundario)\n";
     const data = await callClaudeGuarded(extra => buildAnalyzePrompt(ticker, quote, mp, indicators, fres, geometry, { cov: fcov, model: fmodel, macro, extraFun }) + geoBlock + macroBlock + evBlock + ledgerBlock + extra, geometry, ticker);
     AtlasCore.applyEventToSis(data, ev);
-    data.fun = AtlasCore.fundamentalsDisplay(fres.fields); // card de fundamentos 100% dos campos validados (o LLM nao preenche numeros)
+    data.fun = AtlasCore.fundamentalsDisplay(fres.fields); if (fcov.integrityError) Object.keys(data.fun).forEach(k => { data.fun[k] = "DATA_INTEGRITY_ERROR"; }); // card de fundamentos 100% dos campos validados (o LLM nao preenche numeros)
     // card TECNICO: volume e MACD vem do nucleo (o LLM escrevia 'ABAIXO'/'Signal acima do MACD' direto no card)
     data.tec = Object.assign({}, data.tec, { volume: geometry.volume.usable ? geometry.volume.label+" ("+geometry.volume.ratio.toFixed(2)+"x media)" : geometry.volume.info, macd: geometry.macdText });
     data.fundamentalCoverage = fcov; data.fundamentalScore = fscore.score; data.fundamentalFields = fres.fields; data.fundamentalIntegrity = { errors: fres.errors, conflicts: fres.conflicts }; data.geography = geography; data.macroItems = macroItems;
@@ -3465,7 +3559,7 @@ async function analyze(tickerOverride) {
       setTimeout(() => renderCharts(indicators, 60), 300);
       setChartPeriod(60);
     }
-  } catch(e) {
+  } catch(e) { try { if (typeof window !== "undefined") window.__lastErr = e && (e.stack || e.message); } catch(x) {}
     clearInterval(iv);
     document.getElementById("loadA").style.display = "none";
     document.getElementById("errA").textContent = "ERRO: "+e.message;
@@ -3671,7 +3765,7 @@ function renderResult(d, quote, indicators, geometry) {
 
   const sis = sec("5 SISTEMAS DE CONFIRMACAO")
     +'<div style="display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin-bottom:10px;">'
-    +(d.sis?Object.entries(d.sis).map(([k,s])=>{const noData=s.v==="INSUFFICIENT_DATA"; const vc=noData?"var(--dim)":s.v==="COMPRA"||s.v==="COMPRA FORTE"?"var(--green)":s.v==="VENDA"?"var(--red)":"var(--yellow)";return '<div style="background:var(--card);border:1px solid var(--border);border-bottom:2px solid '+vc+';padding:12px 8px;text-align:center;">'
+    +(d.sis?Object.entries(d.sis).map(([k,s])=>{const noData=s.v==="INSUFFICIENT_DATA"||s.v==="DATA_INTEGRITY_ERROR"; const vc=noData?"var(--dim)":s.v==="COMPRA"||s.v==="COMPRA FORTE"?"var(--green)":s.v==="VENDA"?"var(--red)":"var(--yellow)";return '<div style="background:var(--card);border:1px solid var(--border);border-bottom:2px solid '+vc+';padding:12px 8px;text-align:center;">'
       +'<div style="font-family:monospace;font-size:8px;color:var(--dim);margin-bottom:5px">'+(SIS[k]||k)+'</div>'
       +'<div style="font-family:Rajdhani,sans-serif;font-size:11px;font-weight:700;color:'+vc+';margin-bottom:3px">'+(noData?(s.display||"DADOS_INSUFICIENTES"):s.v)+'</div>'
       +'<div style="font-family:Rajdhani,sans-serif;font-size:20px;font-weight:700;color:'+(s.s==null?"var(--dim)":s.s>=75?"var(--green)":s.s>=60?"#88ff44":s.s>=40?"var(--yellow)":"var(--red)")+'">'+(s.s==null?"N/A":s.s)+'</div>'
@@ -6185,6 +6279,31 @@ async function gerarRelatorio() {
 // memoria de eventos (activeEvents): localStorage por navegador/dispositivo (nao sincroniza entre dispositivos)
 function loadActiveEvents() { try { return JSON.parse(localStorage.getItem("atlas_active_events_v1") || "{}") || {}; } catch(e) { return {}; } }
 function saveActiveEvents(s) { try { localStorage.setItem("atlas_active_events_v1", JSON.stringify(s)); } catch(e) { console.warn("[ATLAS][EVENT] ledger nao salvo:", e.message); } }
+function loadFundHistory(ticker) { try { return ((JSON.parse(localStorage.getItem("atlas_fund_history_v1") || "{}") || {})[ticker.toUpperCase()]) || {}; } catch(e) { return {}; } }
+function saveFundHistory(ticker, fres) {
+  try {
+    const all = JSON.parse(localStorage.getItem("atlas_fund_history_v1") || "{}") || {}, h = all[ticker.toUpperCase()] || {};
+    ["revenue","ebitda","ebit"].forEach(k => { const f = fres.fields[k]; if (f && f.status === "VERIFIED_PRIMARY" && f.value !== null && !/LTM|12M|TTM/i.test(String(f.period))) h[k] = { value: f.value, period: f.period }; });
+    all[ticker.toUpperCase()] = h; localStorage.setItem("atlas_fund_history_v1", JSON.stringify(all));
+  } catch(e) { /* best-effort */ }
+}
+// referencias INDEPENDENTES do documento analisado: (1) ultimo valor trimestral ja aceito como VERIFIED_PRIMARY (historico local); (2) TTM da API de multiplos (/4). So banda de sanidade.
+function buildFundPriors(fun, hist) {
+  const pr = {};
+  [["revenue","receita_ttm_mi"],["ebitda","ebitda_ttm_mi"]].forEach(([k, ak]) => {
+    const ttm = AtlasCore.num(fun && fun[ak]), h = (hist && hist[k]) ? AtlasCore.num(hist[k].value) : null;
+    if (ttm !== null || h !== null) pr[k] = { ttm: ttm, quarterly: h !== null ? h : (ttm !== null ? ttm / 4 : null), source: h !== null ? "historico local " + hist[k].period : "API TTM/4" };
+  });
+  return pr;
+}
+async function syncActiveEvents(ticker) {
+  let local = loadActiveEvents();
+  try { if (typeof fetch === "function") { const r = await fetch("/api/eventos?ticker=" + encodeURIComponent(ticker)); if (r && r.ok) { const d = await r.json(); if (d && Array.isArray(d.events)) local = AtlasCore.mergeEventStores(local, { [ticker.toUpperCase()]: d.events }); } } } catch(e) { /* servidor indisponivel: segue so com o ledger local */ }
+  return local;
+}
+async function pushActiveEvents(store, ticker) {
+  try { if (typeof fetch === "function") await fetch("/api/eventos", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ticker, events: (store || {})[ticker.toUpperCase()] || [] }) }); } catch(e) { /* best-effort */ }
+}
 async function callClaudeWebJson(prompt) {
   const r = await fetch("/api/analyze", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt, web: true }) });
   if (!r.ok) throw new Error("web "+r.status);
@@ -6195,7 +6314,7 @@ async function callClaudeWebJson(prompt) {
 }
 // 2 tentativas: a 1a busca vazia NUNCA encerra a investigacao
 async function investigateEvent(ticker, setor, trig) {
-  const base = "Voce e um pesquisador. Use a ferramenta de busca web. Ativo B3: "+ticker+(setor?" (setor: "+setor+")":"")+". O preco variou "+(trig.return1d!==null?trig.return1d.toFixed(2)+"% em 1 pregao":"")+(trig.return2d!==null?" e "+trig.return2d.toFixed(2)+"% em 2 pregoes":"")+". ";
+  const base = (trig.eventDate ? "ATENCAO: o movimento atipico ocorreu no pregao de "+trig.eventDate+" (janela dos ultimos 3 pregoes; pesquise esse dia e os seguintes). " : "")+"Voce e um pesquisador. Use a ferramenta de busca web. Ativo B3: "+ticker+(setor?" (setor: "+setor+")":"")+". O preco variou "+(trig.return1d!==null?trig.return1d.toFixed(2)+"% em 1 pregao":"")+(trig.return2d!==null?" e "+trig.return2d.toFixed(2)+"% em 2 pregoes":"")+". ";
   const fmt = " Liste CADA evento separadamente (NAO agregue eventos diferentes em um so). Retorne APENAS JSON: {\"searchesRun\":N,\"state\":\"EVENT_FOUND|EVENT_NOT_FOUND\",\"events\":[{\"title\":\"\",\"date\":\"AAAA-MM-DD\",\"source_url\":\"https://...\",\"summary\":\"\",\"impact\":\"POSITIVE|NEGATIVE|MIXED|NEUTRAL\",\"relevance\":\"LOW|MEDIUM|HIGH|CRITICAL\",\"category\":\"COMPANY|SECTOR_FUNDAMENTAL|INDEX|MACRO|REGULATORY|OTHER\",\"confidence\":\"LOW|MEDIUM|HIGH\",\"directlyRelatedToBusinessModel\":true}]}. Inclua SOMENTE eventos com URL real e data. Nao invente. Se nada for encontrado, events=[]. Classifique relevancia CRITICAL/HIGH quando o fato afetar diretamente o modelo economico da empresa (ex.: preco de usados e valor residual da frota para locadoras). Eventos de indice (ex.: entrada em previa do Ibovespa) e de mercado geral tem categoria INDEX/MACRO.";
   const passes = [
     base+"Pesquise noticias das ULTIMAS 24 HORAS e 3 DIAS sobre: o ticker, o nome da empresa, o setor e o Ibovespa. Identifique TODOS os motivos do movimento."+fmt,
@@ -6217,11 +6336,12 @@ async function investigateEvent(ticker, setor, trig) {
 async function fundamentalFallback(ticker, setor) {
   const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRac":{...},"marginEbitdaGtf":{...},"marginEbitdaRentalTotal":{...},"marginEbitdaUsedCars":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
   const geo = '"geography":{"operationalPresence":"Brazil|global|mixed|unknown","internationalDebt":true,"foreignRevenuePct":null,"foreignRevenueEvidence":"url ou vazio"}';
-  const common = " Cada campo = {value, unit, period, source_url, denominator} (denominator = base do indice, ex.: 'lucro liquido LTM / patrimonio liquido medio'; ROE e ROIC devem ser os LTM do release, nao anualizacao do trimestre); dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
+  const ENTITY_RULES = " ENTIDADE (obrigatorio): inclua no JSON o bloco \"entity\":{\"issuer\":\"razao social do emissor\",\"cnpj\":\"\",\"ticker\":\""+ticker+"\",\"document\":\"documento de origem, ex.: Release 3T26 / ITR 3T26\"} e, em CADA campo, \"scope\":\"CONSOLIDATED\" ou \"SEGMENT\" (com \"segment\" quando SEGMENT) e \"unit\" na unidade ORIGINAL do documento. NUNCA devolva valor de segmento (RAC, GTF, Seminovos) ou de outra empresa do grupo como consolidado; se o documento for de outra entidade, devolva value=null.";
+  const common = ENTITY_RULES + " Cada campo = {value, unit, period, source_url, denominator} (denominator = base do indice, ex.: 'lucro liquido LTM / patrimonio liquido medio'; ROE e ROIC devem ser os LTM do release, nao anualizacao do trimestre); dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
   const p1 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Busque SOMENTE fontes PRIMARIAS: o release de resultados / central de resultados do ULTIMO trimestre no site de Relacoes com Investidores (RI) da companhia, e o ITR/DFP na CVM (rad.cvm.gov.br) ou B3. NAO use portais, blogs ou agregadores."+common;
   const p2 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Fontes primarias nao trouxeram dados suficientes. Busque fontes secundarias confiaveis (consenso, portais financeiros) para os campos ainda ausentes; informe sempre a URL e o periodo."+common;
   // p1c: versao COMPACTA da 1a passada (so metricas-chave). O JSON completo pode estourar max_tokens e o parse falha: sem isso a passada PRIMARIA era perdida em silencio e so a secundaria sobrava.
-  const p1c = "Use a ferramenta de busca web. Empresa B3: "+ticker+". SOMENTE fontes PRIMARIAS (RI da companhia, release do ULTIMO trimestre, ITR/DFP na CVM ou B3). Responda CURTO, APENAS JSON: {\"fields\":{\"revenue\":{\"value\":null,\"unit\":\"R$ mi\",\"period\":\"3T26\",\"source_url\":\"\"},\"ebitda\":{...},\"netIncome\":{...},\"roe\":{\"period\":\"3T26 LTM\"},\"roic\":{\"period\":\"3T26 LTM\"},\"netDebtEbitda\":{...},\"marginEbitdaConsolidated\":{...}}}. Cada campo = {value, unit, period, source_url}. Use null se nao achar; nao estime.";
+  const p1c = "Use a ferramenta de busca web. Empresa B3: "+ticker+". SOMENTE fontes PRIMARIAS (RI da companhia, release do ULTIMO trimestre, ITR/DFP na CVM ou B3). Responda CURTO, APENAS JSON: {\"fields\":{\"revenue\":{\"value\":null,\"unit\":\"R$ mi\",\"period\":\"3T26\",\"source_url\":\"\"},\"ebitda\":{...},\"netIncome\":{...},\"roe\":{\"period\":\"3T26 LTM\"},\"roic\":{\"period\":\"3T26 LTM\"},\"netDebtEbitda\":{...},\"marginEbitdaConsolidated\":{...}}}. Cada campo = {value, unit, period, source_url, scope}."+ENTITY_RULES+" Use null se nao achar; nao estime.";
   const sets = [], diag = []; let geography = null, any = false;
   for (const p of [p1, p2]) {
     let j = null;
