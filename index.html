@@ -439,23 +439,32 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   const distanceToStopPct = (price, stop) => { const p = num(price), s = num(stop); return (p > 0 && s !== null) ? (p - s) / p * 100 : null; };
   const distanceToTargetPct = (price, target) => { const p = num(price), t = num(target); return (p > 0 && t !== null) ? (t - p) / p * 100 : null; };
 
+  const MA_TOLERANCE_PCT = 0.25; // configuravel: |preco/MA - 1| <= 0,25% => AT_MA
   function priceVsMA(price, ma) {
     const p = num(price), m = num(ma);
     if (p === null || m === null) return 'UNKNOWN';
-    const a = r2(p), b = r2(m);
-    return a > b ? 'ABOVE' : a < b ? 'BELOW' : 'EQUAL';
+    if (!(m > 0)) return 'UNKNOWN';
+    return Math.abs(p / m - 1) * 100 <= MA_TOLERANCE_PCT ? 'AT_MA' : p > m ? 'ABOVE' : 'BELOW'; // AT_MA: |preco/MA-1| <= tolerancia (nem acima nem abaixo)
+  }
+  // distancia deterministica preco x media: absoluta (R$) e percentual; o texto consome SOMENTE estes campos
+  function maDistance(price, ma, label) {
+    const p = num(price), m = num(ma); if (p === null || m === null || !(m > 0)) return { distanceAbs: null, distancePct: null, relation: 'UNKNOWN', text: null };
+    const abs = Math.round((p - m) * 1e4) / 1e4, pct = (p / m - 1) * 100, rel = priceVsMA(p, m), fp = (v) => String(Math.round(v * 100) / 100).replace('.', ',');
+    const t = rel === 'AT_MA' ? 'Preco R$' + fp(p) + ' praticamente na ' + label + ' (R$' + fp(m) + '; ' + (pct >= 0 ? '+' : '-') + fp(Math.abs(pct)) + '%).' : 'Preco R$' + fp(p) + ' esta R$' + fp(Math.abs(abs)) + ' (' + fp(Math.abs(pct)) + '%) ' + (rel === 'ABOVE' ? 'acima' : 'abaixo') + ' da ' + label + ' (R$' + fp(m) + ').';
+    return { distanceAbs: abs, distancePct: Math.round(pct * 100) / 100, relation: rel, text: t };
   }
   function mmStack(price, mm9, mm21, mm50, mm200) {
     const v = { 9: priceVsMA(price, mm9), 21: priceVsMA(price, mm21), 50: priceVsMA(price, mm50), 200: priceVsMA(price, mm200) };
     if (Object.values(v).some(x => x === 'UNKNOWN')) return { stack: 'UNKNOWN', detalhe: v };
-    const up = (k) => v[k] !== 'BELOW', dn = (k) => v[k] !== 'ABOVE';
+    const up = (k) => v[k] === 'ABOVE', dn = (k) => v[k] === 'BELOW'; // AT_MA nao e acima nem abaixo: o mesmo estado vale para mmStack e trendStructure
     let stack = 'MIXED';
     if (up(9) && up(21) && up(50) && up(200)) stack = 'BULLISH_FULL';
     else if (dn(9) && dn(21) && dn(50) && dn(200)) stack = 'BEARISH_FULL';
     else if (up(9) && up(21) && dn(50) && dn(200)) stack = 'BULLISH_SHORT';
     else if (dn(9) && dn(21) && up(50) && up(200)) stack = 'BEARISH_SHORT';
     else if (up(9) && up(21) && up(50) && dn(200)) stack = 'RECOVERY';
-    return { stack, detalhe: v };
+    const at = [9, 21, 50, 200].filter(k => v[k] === 'AT_MA');
+    return { stack, detalhe: v, atMa: at, note: at.length ? 'MM' + at.join('/MM') + ' em AT_MA (tolerancia ' + MA_TOLERANCE_PCT + '%): nao conta como acima nem abaixo; estrutura plena indisponivel' : null };
   }
 
   // distancia percentual do preco a uma media/referencia: (preco/ref - 1)*100
@@ -478,7 +487,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     else if (short === 'BEARISH_PULLBACK' && medium === 'BULLISH' && long === 'BULLISH') regime = 'PULLBACK_IN_UPTREND';
     else if (short === 'BEARISH_PULLBACK') regime = 'CORRECTION';
     else if (short === 'BEARISH' && medium === 'BEARISH' && long === 'BEARISH') regime = 'DOWNTREND';
-    return { trendShort: short, trendMedium: medium, trendLong: long, trendRegime: regime };
+    const at = [9, 21, 50, 200].filter((k, i) => [v9, v21, v50, v200][i] === 'AT_MA');
+    return { trendShort: short, trendMedium: medium, trendLong: long, trendRegime: regime, atMa: at, trendNote: at.length ? 'MM' + at.join('/MM') + ' em AT_MA (|preco/MA-1| <= ' + MA_TOLERANCE_PCT + '%): nao conta como acima nem abaixo; por isso a estrutura de curto prazo fica NEUTRAL (mesma regra do mmStack)' : null };
   }
 
   // ---------- volume ----------
@@ -860,6 +870,33 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const scope = g('scope') ? String(g('scope')).toUpperCase() : null;
     return { issuerIdentity: g('issuer'), ticker: g('ticker') ? String(g('ticker')).toUpperCase().replace(/\.SA$/, '') : null, cnpj: g('cnpj'), period: (x && x.period) || null, scope: (scope === 'CONSOLIDATED' || scope === 'SEGMENT') ? scope : (scope ? 'UNKNOWN' : null), segment: g('segment') ? String(g('segment')).toUpperCase() : null, unit: normUnit((x && x.unit) || null), sourceDocumentId: g('document') };
   }
+  // METRIC IDENTITY: fonte primaria + emissor correto NAO bastam; a metrica precisa ser semanticamente a pedida (numerador/denominador/base de calculo).
+  const METRIC_SPEC = {
+    netDebtEbitda: { metricId: 'NET_DEBT_TO_EBITDA', label: 'Divida liquida / EBITDA', numerator: ['NET_DEBT'], denominator: ['EBITDA_LTM', 'EBITDA_LTM_COVENANT'], note: 'EBITDA anualizado (do trimestre), bruta/EBITDA e outros indices sao OUTRAS metricas' },
+    roe: { metricId: 'ROE', label: 'ROE', numerator: ['NET_INCOME', 'NET_INCOME_LTM'], denominator: ['EQUITY', 'EQUITY_AVG', 'EQUITY_AVG_LTM', 'EQUITY_END'], note: '' },
+    roic: { metricId: 'ROIC', label: 'ROIC', numerator: ['NOPAT', 'NOPAT_LTM', 'EBIT_AFTER_TAX', 'EBIT_AFTER_TAX_LTM'], denominator: ['INVESTED_CAPITAL', 'INVESTED_CAPITAL_AVG', 'INVESTED_CAPITAL_AVG_LTM'], note: '' } };
+  const normId = (s) => (s === null || s === undefined || s === '') ? null : stripAcc(String(s)).toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  function fundMetric(x) {
+    const m = (x && x.metric && typeof x.metric === 'object') ? x.metric : (x || {}), g = (...ks) => { for (const k of ks) if (m && m[k] !== undefined && m[k] !== null && m[k] !== '') return m[k]; return null; };
+    const out = { metricId: normId(g('metricId', 'metric_id', 'id')), metricLabel: g('metricLabel', 'metric_label', 'label'), numerator: normId(g('numerator')), denominator: normId(g('denominator_id', 'denominatorId', 'denominator')), calculationBasis: g('calculationBasis', 'calculation_basis', 'basis') };
+    return (out.metricId || out.numerator || out.denominator) ? out : null;
+  }
+  // avalia a identidade semantica da metrica; mismatch => status METRIC_MISMATCH (rejeitada); sem metadados => nao pode ser VERIFIED_PRIMARY
+  function assessMetric(k, f) {
+    const spec = METRIC_SPEC[k]; if (!spec || !f || f.value === null || f.value === undefined) return f;
+    const mm = f.metricMeta || null, issues = [], unver = [];
+    if (!mm) unver.push('metricId/numerador/denominador nao informados');
+    else {
+      if (!mm.metricId) unver.push('metricId ausente'); else if (mm.metricId !== spec.metricId) issues.push({ code: 'METRIC_ID', expected: spec.metricId, found: mm.metricId });
+      if (!mm.numerator) unver.push('numerador ausente'); else if (spec.numerator.indexOf(mm.numerator) < 0) issues.push({ code: 'NUMERATOR', expected: spec.numerator.join('|'), found: mm.numerator });
+      if (!mm.denominator) unver.push('denominador ausente'); else if (spec.denominator.indexOf(mm.denominator) < 0) issues.push({ code: 'DENOMINATOR', expected: spec.denominator.join('|'), found: mm.denominator });
+    }
+    const out = Object.assign({}, f, { metricIssues: issues, metricVerified: issues.length === 0 && unver.length === 0 && f.metricVerified !== false });
+    if (unver.length) out.unverifiedReasons = (f.unverifiedReasons || []).concat(unver);
+    if (issues.length) { out.status = 'METRIC_MISMATCH'; out.verified = false; out.rejectedValue = f.value; }
+    else if (unver.length && f.status === 'VERIFIED_PRIMARY') { out.status = 'SOURCE_VERIFIED_ONLY'; out.verified = false; }
+    return out;
+  }
   const FLOW_KEYS = ['revenue', 'ebitda', 'ebit'];
   // avalia UMA metrica candidata contra o emissor/periodo pedidos. Retorna o campo anotado (status pode virar ENTITY_MISMATCH / SOURCE_VERIFIED_ONLY).
   function assessEntity(k, f, req, refPeriod) {
@@ -898,7 +935,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     Object.keys(FUND_CANON).forEach(k => {
       const x = src[k]; if (!x || num(x.value) === null) return; const st = classifySourceType(x.source_url), m = FUND_META[k] || [null, 'CONSOLIDATED', null];
       const fld = fundField(x.value, { unit: FUND_CANON[k], period: x.period, source: x.source_url, sourceType: st === 'UNKNOWN' ? 'WEB_GENERIC' : st, denominator: x.denominator || m[2], metric: m[0], segment: m[1] });
-      fld.entity = fundEntity(x, top);
+      fld.entity = fundEntity(x, top); fld.metricMeta = fundMetric(x);
       const expScope = m[1] !== 'CONSOLIDATED' ? 'SEGMENT' : 'CONSOLIDATED';
       if (fld.entity.scope && fld.entity.scope !== expScope) { fld.status = 'ENTITY_MISMATCH'; fld.verified = false; fld.rejectedValue = fld.value; fld.entityIssues = [{ code: 'SCOPE', expected: expScope, found: fld.entity.scope + (fld.entity.segment ? ' ' + fld.entity.segment : '') }]; } // ex.: receita de SEGMENTO apresentada como consolidada
       else if (!fld.entity.scope && x.segment && String(x.segment).toUpperCase() !== m[1]) { fld.status = 'SEGMENT_AMBIGUOUS'; fld.verified = false; fld.claimedSegment = String(x.segment).toUpperCase(); } // ex.: valor do RAC informado como consolidado
@@ -924,6 +961,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       refPeriod = req.period ? normPeriod(req.period).base : (Object.keys(cnt).sort((a, b) => cnt[b] - cnt[a] || (b > a ? 1 : -1))[0] || null);
       sets = (sets || []).map(s => { const o2 = {}; Object.keys(s || {}).forEach(k => { const f = s[k]; if (!f || f.value === null || f.value === undefined) { o2[k] = f; return; } let a = f.entity ? assessEntity(k, f, R, refPeriod) : (f.status === 'VERIFIED_PRIMARY' ? Object.assign({}, f, { status: 'SOURCE_VERIFIED_ONLY', verified: false, sourceVerified: true, entityVerified: false, metricVerified: false, unverifiedReasons: ['sem metadados de entidade (emissor/escopo/unidade)'] }) : f);
         const ol = flagOutlier(k, a, opts.priors); if (ol) { errors.push(ol); a = Object.assign({}, a, { status: 'OUTLIER_REVIEW', verified: false, rejectedValue: a.value }); }
+        if (a.status !== 'ENTITY_MISMATCH') { const am = assessMetric(k, a); if (am.status === 'METRIC_MISMATCH') errors.push({ code: 'FUNDAMENTAL_METRIC_MISMATCH', field: k, value: am.rejectedValue, period: f.period, source: f.source, issues: am.metricIssues, declared: am.metricMeta }); a = am; }
         if (a.status === 'ENTITY_MISMATCH') errors.push({ code: 'FUNDAMENTAL_ENTITY_MISMATCH', field: k, value: a.rejectedValue, period: f.period, source: f.source, issues: a.entityIssues });
         o2[k] = a; }); return o2; });
     }
@@ -931,8 +969,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     Object.keys(names).forEach(k => {
       const all = sets.map(s => s && s[k]).filter(f => f && f.value !== null);
       all.filter(f => f.status === 'SEGMENT_AMBIGUOUS').forEach(f => errors.push({ code: 'SEGMENT_AMBIGUOUS', field: k, claimedSegment: f.claimedSegment || f.segment, expectedSegment: (FUND_META[k] || [])[1] || null, value: f.value, detail: 'segmento incerto/divergente: valor NAO usado' }));
-      const rej = all.filter(f => f.status === 'ENTITY_MISMATCH' || f.status === 'OUTLIER_REVIEW'); if (rej.length) rejected[k] = rej;
-      const cands = all.filter(f => f.status !== 'SEGMENT_AMBIGUOUS' && f.status !== 'ENTITY_MISMATCH' && f.status !== 'OUTLIER_REVIEW');
+      const rej = all.filter(f => f.status === 'ENTITY_MISMATCH' || f.status === 'OUTLIER_REVIEW' || f.status === 'METRIC_MISMATCH'); if (rej.length) rejected[k] = rej;
+      const cands = all.filter(f => f.status !== 'SEGMENT_AMBIGUOUS' && f.status !== 'ENTITY_MISMATCH' && f.status !== 'OUTLIER_REVIEW' && f.status !== 'METRIC_MISMATCH');
       if (!cands.length) { if (rej.length) out[k] = Object.assign({}, rej[0], { value: null }); return; } // so rejeitados: o valor NAO circula (rejectedValue fica so no registro)
       const byRank = cands.slice().sort((a, b) => srcRank(a) - srcRank(b));
       const prim = byRank.filter(f => f.status === 'VERIFIED_PRIMARY');
@@ -963,6 +1001,12 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
         else { const fromPrim = nm.status === 'VERIFIED_PRIMARY' && rev.status === 'VERIFIED_PRIMARY'; out[cons] = { value: Math.round(comp * 100) / 100, unit: '%', period: rev.period, source: 'DERIVED: ' + nk + ' / revenue', sourceType: 'DERIVED', verified: fromPrim, status: fromPrim ? 'DERIVED_FROM_PRIMARY' : 'DERIVED_UNVERIFIED' }; }
       }
     });
+    // CROSS-CHECK deterministico DL/EBITDA: divida liquida / EBITDA (anualizado se trimestral) deve ficar numa banda do indice reportado; fora => FUNDAMENTAL_METRIC_MISMATCH
+    { const r = out.netDebtEbitda, nd = out.netDebt, eb = out.ebitda;
+      if (usableField(r) && usableField(nd) && usableField(eb) && eb.value > 0 && nd.value > 0 && nd.unit === 'R$ mi' && eb.unit === 'R$ mi') {
+        const ltm = !!(normPeriod(eb.period) || {}).ltm, mult = ltm ? 1 : 4, implied = nd.value / (eb.value * mult), lo = implied * 0.75, hi = implied * 1.25;
+        if (r.value < lo || r.value > hi) { errors.push({ code: 'FUNDAMENTAL_METRIC_MISMATCH', field: 'netDebtEbitda', value: r.value, implied: Math.round(implied * 100) / 100, band: [Math.round(lo * 100) / 100, Math.round(hi * 100) / 100], issues: [{ code: 'IDENTITY_CROSSCHECK', detail: 'DL/EBITDA reportado fora da banda implicita por divida liquida / EBITDA' + (ltm ? ' LTM' : ' anualizado (x4)') + '; provavel outra razao (outro denominador/base)' }], source: r.source, period: r.period });
+          rejected.netDebtEbitda = (rejected.netDebtEbitda || []).concat([Object.assign({}, r, { status: 'METRIC_MISMATCH', rejectedValue: r.value })]); out.netDebtEbitda = Object.assign({}, r, { value: null, status: 'METRIC_MISMATCH', verified: false, rejectedValue: r.value }); } } }
     const flat = {};
     Object.keys(out).forEach(k => { const f = out[k]; if (usableField(f)) { flat[k] = f.value; (LEGACY_ALIASES[k] || []).forEach(a => { if (flat[a] === undefined) flat[a] = f.value; }); } });
     // integridade: mismatch de entidade SEM substituto valido para a mesma metrica => modulo FUNDAMENTOS invalido (DATA_INTEGRITY_ERROR)
@@ -1101,6 +1145,29 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const ad = Math.abs(d), pass = ad <= MAX_DOWNSIDE_PCT + 1e-9, fp = (v) => String(Math.round(v * 100) / 100).replace('.', ',');
     return { gate: pass ? 'PASS' : 'FAIL', text: (stop) => 'Stop estrutural em R$' + fp(num(stop)) + ' implica risco de ' + fp(ad) + '%, ' + (pass ? 'dentro do limite de ' : 'acima do limite de ') + MAX_DOWNSIDE_PCT + '%.' };
   }
+  // ---------- TRAVAS / GATES: lista auditavel (nome, valor, limiar, PASS/FAIL, motivo); nunca so "6/7" ----------
+  const MIN_RR_GATE = 1.5, MIN_STOP_DIST_PCT = 0.5, MIN_UPSIDE_RESIST_PCT = 3;
+  function evaluateGates(g, ctx) {
+    ctx = ctx || {}; const gates = [], f2 = (v) => v === null || v === undefined ? 'n/d' : String(Math.round(v * 100) / 100).replace('.', ',');
+    const add = (id, label, critical, value, op, threshold, ok, reason, na) => gates.push({ id, label, critical, value: value === undefined ? null : value, op, threshold, status: na ? 'UNAVAILABLE' : (ok ? 'PASS' : 'FAIL'), reason: reason || '' });
+    const rr = g.rewardRisk30d; add('rr', 'R/R 30D', true, rr, '>=', MIN_RR_GATE, rr !== null && rr >= MIN_RR_GATE, 'R/R30 ' + f2(rr) + ' ' + (rr !== null && rr >= MIN_RR_GATE ? '>=' : '<') + ' ' + f2(MIN_RR_GATE), false);
+    const d = g.downsidePct === null || g.downsidePct === undefined ? null : Math.abs(g.downsidePct), sOk = d !== null && d > MIN_STOP_DIST_PCT && d <= MAX_DOWNSIDE_PCT;
+    add('stop_viavel', 'RISCO DO STOP', true, d, '<=', MAX_DOWNSIDE_PCT, sOk, d === null ? 'stop indisponivel' : 'risco ' + f2(d) + '% ' + (d <= MAX_DOWNSIDE_PCT ? '<=' : '>') + ' ' + MAX_DOWNSIDE_PCT + '%' + (d <= MIN_STOP_DIST_PCT ? ' (stop colado: <= ' + MIN_STOP_DIST_PCT + '%)' : ''), d === null);
+    add('tendencia', 'TENDENCIA', true, g.trendRegime, '!=', 'DOWNTREND', g.trendRegime !== 'DOWNTREND', 'regime ' + g.trendRegime, g.trendRegime === 'UNKNOWN');
+    const u = g.upsideToResistancePct === undefined ? null : num(g.upsideToResistancePct); add('upside', 'UPSIDE ATE RESISTENCIA', true, u, '>=', MIN_UPSIDE_RESIST_PCT, u !== null && u >= MIN_UPSIDE_RESIST_PCT, 'upside ate resistencia ' + f2(u) + '%', u === null);
+    const rsi = num(ctx.rsi), pb = num(ctx.pctB); add('nao_sobrecomprado', 'NAO SOBRECOMPRADO (RSI>70 e %B>100)', true, rsi === null || pb === null ? null : 'RSI ' + f2(rsi) + ' / %B ' + f2(pb), '!', 'RSI>70 e %B>100', !(rsi > 70 && pb > 100), 'RSI ' + f2(rsi) + ', %B ' + f2(pb), rsi === null || pb === null);
+    const v = g.volume; if (v && v.usable) { add('volume', 'VOLUME >= 0,3x', false, v.ratio, '>=', 0.3, v.ratio >= 0.3, 'razao ' + f2(v.ratio) + 'x'); add('volume_forte', 'VOLUME >= 1,0x', false, v.ratio, '>=', 1.0, v.ratio >= 1.0, 'razao ' + f2(v.ratio) + 'x'); }
+    else { add('volume', 'VOLUME >= 0,3x', false, null, '>=', 0.3, false, (v && v.cls) || 'volume indisponivel', true); add('volume_forte', 'VOLUME >= 1,0x', false, null, '>=', 1.0, false, (v && v.cls) || 'volume indisponivel', true); }
+    add('rsi', 'RSI 25-75', false, rsi, 'entre', '25-75', rsi !== null && rsi >= 25 && rsi <= 75, 'RSI ' + f2(rsi), rsi === null);
+    const cx = ctx.macdCrossover; add('macd', 'MACD sem cruzamento de baixa', false, cx === undefined ? null : cx, '!=', 'CRUZAMENTO_BAIXA', cx !== 'CRUZAMENTO_BAIXA', 'cruzamento ' + cx, cx === undefined || cx === null);
+    add('bollinger', 'BOLLINGER %B <= 100', false, pb, '<=', 100, pb !== null && pb <= 100, '%B ' + f2(pb), pb === null);
+    const by = (s) => gates.filter(x => x.status === s), crit = gates.filter(x => x.critical), critFail = crit.filter(x => x.status === 'FAIL'), sec = gates.filter(x => !x.critical && x.status !== 'UNAVAILABLE');
+    const rrFail = gates[0].status !== 'PASS', otherFail = crit.filter(x => x.id !== 'rr' && x.status === 'FAIL');
+    const passedCrit = !rrFail && otherFail.length <= 1, secPass = sec.filter(x => x.status === 'PASS').length, passed = passedCrit && secPass >= 2;
+    return { gates, pass: by('PASS').length, fail: by('FAIL').length, unavailable: by('UNAVAILABLE').length, total: gates.length, criticalFailed: critFail.map(x => x.id), passed, secondaryPassed: secPass,
+      text: by('PASS').length + ' PASS / ' + by('FAIL').length + ' FAIL / ' + by('UNAVAILABLE').length + ' INDISPONIVEL de ' + gates.length + ' travas deterministicas',
+      lines: gates.map(x => x.label + ': ' + (x.value === null ? 'n/d' : (typeof x.value === 'number' ? f2(x.value) : x.value)) + ' ' + x.op + ' ' + x.threshold + ' -> ' + x.status + ' (' + x.reason + ')') };
+  }
   function calculateTradeGeometry(input) {
     const price = cents(input.price), stop = cents(input.stop), t15 = cents(input.target15), t30 = cents(input.target30);
     const errors = [], missing = [], noUpside = [];
@@ -1177,6 +1244,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       reward30Abs: g.reward30Abs, upside30dPct: g.upside30Pct, rewardRisk30d: g.rr30,
       priceVsMm9: priceVsMA(g.price, m.mm9), priceVsMm21: priceVsMA(g.price, m.mm21),
       priceVsMm50: priceVsMA(g.price, m.mm50), priceVsMm200: priceVsMA(g.price, m.mm200),
+      maDistances: { mm9: maDistance(g.price, m.mm9, 'MM9'), mm21: maDistance(g.price, m.mm21, 'MM21'), mm50: maDistance(g.price, m.mm50, 'MM50'), mm200: maDistance(g.price, m.mm200, 'MM200') },
       resistancePrice: num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
       target30ToResistance: target30ToResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
       target15ToResistance: target15ToResistance(g.target15, ind.suporte_resistencia && ind.suporte_resistencia.resistencia),
@@ -1184,7 +1252,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       target30DistanceAbs: target30ToResistance(g.target30, ind.suporte_resistencia && ind.suporte_resistencia.resistencia).distanceAbs,
       macdVsSignal: mc.macdVsSignal, macdHistogramExpected: mc.histogramExpected, macdHistogramConsistent: mc.histogramConsistent, macdText: mc.text,
       upsideToResistancePct: (g.price > 0 && num(ind.suporte_resistencia && ind.suporte_resistencia.resistencia) !== null) ? upsidePct(g.price, ind.suporte_resistencia.resistencia) : null,
-      mmStack: st.stack, trendShort: tr.trendShort, trendMedium: tr.trendMedium, trendLong: tr.trendLong, trendRegime: tr.trendRegime,
+      mmStackNote: st.note, trendNote: tr.trendNote, mmAtMa: st.atMa, mmStack: st.stack, trendShort: tr.trendShort, trendMedium: tr.trendMedium, trendLong: tr.trendLong, trendRegime: tr.trendRegime,
       mfi: interpretMFI(ind.smart_money && ind.smart_money.money_flow_index, ind.smart_money && ind.smart_money.sinal),
       vwapReading: interpretVwap(ind.indicadores && ind.indicadores.vwap && ind.indicadores.vwap.diferenca_pct),
       volume: (() => {
@@ -1236,6 +1304,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + 'TARGET_30D=' + f(g.target30d) + ' | UPSIDE_30D=' + fmtPct(g.upside30dPct) + ' | RR_30D=' + fmtRewardRisk(g.rewardRisk30d) + '\n'
       + 'PRICE_VS_MM9=' + g.priceVsMm9 + ' | PRICE_VS_MM21=' + g.priceVsMm21 + ' | PRICE_VS_MM50=' + g.priceVsMm50 + ' | PRICE_VS_MM200=' + g.priceVsMm200 + '\n'
       + 'MM_STACK=' + g.mmStack + ' | INTEGRIDADE=' + g.integrityStatus + '\n'
+      + (g.maDistances ? ['mm9', 'mm21', 'mm50', 'mm200'].filter(k => g.maDistances[k].text).map(k => 'DIST_' + k.toUpperCase() + ': abs=' + g.maDistances[k].distanceAbs + ' pct=' + g.maDistances[k].distancePct + '% | TEXTO_OFICIAL: ' + g.maDistances[k].text).join('\n') + '\nNAO calcule diferenca em R$ entre preco e medias: use SOMENTE os campos DIST_ acima.\n' : '')
+      + (g.trendNote ? 'NOTA_ESTRUTURA: ' + g.trendNote + '\n' : '')
       + 'ALVO15D_X_RESISTENCIA=' + g.target15ToResistance.relation + ' | ' + g.target15ToResistance.text + ' | ' + g.target15ToResistance.distanceText + '\n'
       + 'ALVO30D_X_RESISTENCIA=' + g.target30ToResistance.relation + ' | ' + g.target30ToResistance.text + ' | ' + g.target30ToResistance.distanceText + ' (NUNCA troque valores entre 15D e 30D; nunca percentual com sinal negativo)\n'
       + 'MACD_VS_SIGNAL=' + g.macdVsSignal + ' | ' + g.macdText + '\n'
@@ -1293,6 +1363,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     const out = [], t = String(text || '');
     if (g && g.stopRiskGate === 'FAIL' && /dentro d[oe]s? (?:o )?limites?|dentro do risco|risco (?:aceit[aá]vel|controlado|aprovado)|stop (?:aceit[aá]vel|adequado)|abaixo do limite/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz que o stop esta dentro do limite mas STOP_RISK_GATE=FAIL (downside ' + g.downsidePct + '% > ' + g.maxDownsidePct + '%)' });
     if (g && g.stopRiskGate === 'PASS' && /acima do limite|excede o limite|fora do limite de risco/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Texto diz que o stop excede o limite mas STOP_RISK_GATE=PASS' });
+    if (g && g.maDistances) { const re = /R\$\s*(\d+(?:[.,]\d+)?)\s+(abaixo|acima)\s+(?:de|da|das|d[ao]s?)?\s*MM\s*(9|21|50|200)\b/gi; let q;
+      while ((q = re.exec(t)) !== null) { const d = g.maDistances['mm' + q[3]]; if (!d || d.distanceAbs === null) continue; const v = num(q[1]), off = Math.abs(d.distanceAbs);
+        if (Math.abs(v - off) > 0.02) out.push({ severity: 'BLOCK', issue: 'Diferenca absoluta preco x MM' + q[3] + ' no texto (R$' + q[1] + ') diverge da oficial (R$' + (Math.round(off * 100) / 100) + ')' }); } }
     const pv = { 9: g.priceVsMm9, 21: g.priceVsMm21, 50: g.priceVsMm50, 200: g.priceVsMm200 };
     let m; MM_RE.lastIndex = 0;
     while ((m = MM_RE.exec(t)) !== null) {
@@ -1429,7 +1502,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   }
 
   const api = { ENGINE_SCHEMA_VERSION, ANALYSIS_SCHEMA_VERSION, RR_TOL, PCT_TOL, PRICE_TOL, TARGET_15D_FACTOR,
-    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, riskDomainOf, stopRiskGate, MAX_DOWNSIDE_PCT, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
+    num, r2, indicatorStatus, calcRR, upsidePct, downsidePct, distanceToStopPct, distanceToTargetPct, maDistancePct, toTimestampMs, priceVsMA, maDistance, MA_TOLERANCE_PCT, mmStack, trendStructure, isB3Session, rvolTimeAdjusted, classifyVolume, returnsFromBars, eventTrigger, normalizeEventResult, EVENT_IMPACTS, EVENT_RELEVANCE, FUND_MODELS, fundamentalModelFor, riskDomainOf, evaluateGates, MIN_RR_GATE, stopRiskGate, MAX_DOWNSIDE_PCT, recentEventTrigger, mergeEventStores, volumeMetrics, VOLUME_UNITS, interpretMFI, interpretVwap, eventValidUntil, eventAgeSessions, eventDecay, eventPersistenceWindow, PERSISTENCE_SESSIONS, isEventActive, updateActiveEvents, activeEventsFor, composeEventResult, provenanceLog, assessMetric, fundMetric, METRIC_SPEC, assessEntity, flagOutlier, fundEntity, normPeriod, normUnit, ISSUER_REGISTRY, OUTLIER_BAND, fundamentalCoverage, fundamentalSis, consensusCount, WEIGHTED_COVERAGE_MIN, MIN_WEIGHTED_COVERAGE, buildRiskLedger, applyRiskLedger, inferRiskFactorId, RISK_FACTORS, SOURCE_RANK, mergeFundamentals, targetResistance, target15ToResistance, target30ToResistance, confluenceLevel, macdRelation, FUND_META, assessMargin, fundamentalsDisplay, PUBLIC_FIELD_NAMES, aggregateEvents, REL_WEIGHT, EVENT_CATEGORIES, classifySourceType, fundField, fundFromLegacyApi, fundFromWeb, resolveFundamentals, scoreFundamentals, classifyGeography, macroPlan, MACRO_MODELS, STATUS_WEIGHT, eventToSis, applyEventToSis, fundamentalScoreOrNull, buildSwing,
     fmtRewardRisk, fmtPct, calculateTradeGeometry, deriveTargets, buildAnalysisGeometry, governingHorizon, operationGeometry,
     storageFields, officialBlock, makeDivergence, reconcileLLM, postLLMCheck, reviewLLMText, sanitizeLLMText, sanitizeFields, consistencyCheck, checkIntegrity };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
@@ -1838,66 +1911,13 @@ function calcTravas(ind, quote, forcaRelativa, geometryOverride) {
   // FASE1-FECHAMENTO: geometria canonica unica (preco, stop, alvos, R/R). Nada de calculo paralelo aqui.
   const geometry = geometryOverride || AtlasCore.buildAnalysisGeometry({ price: quote?.price, ind, asOf: quote?.time });
 
-  // ─── TRAVAS CRITICAS (R/R obrigatorio; das outras 4 permite 1 falha) ───
-  // CRITICA 1: R/R >= 1.5 no horizonte que governa a trava (30D = alvo ATR limitado pela resistencia, como sempre foi)
-  const rr30 = geometry.rewardRisk30d;
-  travas.rr = rr30 !== null && rr30 >= 1.5; // sem R/R valido => reprova (obrigatoria: nunca aprova sem dado)
-
-  // CRITICA 2: Stop tecnicamente viavel (distancia vem do nucleo; stop ausente = trava indisponivel, nao "viavel")
-  const distStopPct = geometry.downsidePct === null ? null : -geometry.downsidePct;
-  if (distStopPct === null) travasIndisponiveis.push("stop_viavel");
-  else travas.stop_viavel = distStopPct > 0.5 && distStopPct <= 6;
-
-  // CRITICA 3: Tendencia nao fortemente contraria
-  // tendencia vem da geometria (comparacao preco x medias do nucleo), nao do campo pre-calculado do backend
-  if (geometry.trendRegime === "UNKNOWN") travasIndisponiveis.push("tendencia");
-  else travas.tendencia = geometry.trendRegime !== "DOWNTREND";
-
-  // CRITICA 4: Upside real ate resistencia >= 3% (dado ausente => indisponivel, nunca 0)
-  // upside ate a resistencia: calculado pelo nucleo com o MESMO preco da analise (nao usa upsideToResistPct do backend)
-  const upsideToResistPctS = AtlasCore.indicatorStatus(geometry.upsideToResistancePct);
-  const upsideToResistPct = upsideToResistPctS.value;
-  if (upsideToResistPctS.status === "MISSING") travasIndisponiveis.push("upside");
-  else travas.upside = upsideToResistPct >= 3;
-
-  // CRITICA 5: Nao sobrecomprado duplo (RSI > 70 E %B > 100). Qualquer um ausente => indisponivel (nunca 50)
-  const rsiS = AtlasCore.indicatorStatus(ind.indicadores?.rsi?.rsi_ponderado);
-  const pctBS = AtlasCore.indicatorStatus(ind.indicadores?.bollinger?.pctB);
-  if (rsiS.status === "MISSING" || pctBS.status === "MISSING") travasIndisponiveis.push("nao_sobrecomprado");
-  else travas.nao_sobrecomprado = !(rsiS.value > 70 && pctBS.value > 100);
-
-  // ─── TRAVAS SECUNDARIAS (precisa de pelo menos 2 de 5) ───
-  // Volume movido para secundaria: filtro de liquidez (R$5M/dia) ja protege contra iliquidez real
-  // Volume fraco penaliza confianca mas nao reprova sozinho
-  const volRatioS = AtlasCore.indicatorStatus(i.volume?.ratio);
-  const volRatio = volRatioS.value;
-
-  // v1.2: sem projecao linear. Durante o pregao, volume parcial / media diaria NAO e comparavel:
-  // sem RVOL_TIME_ADJUSTED a trava de volume fica INDISPONIVEL (nao reprova, nao aprova).
-  const secundarias = {};
-  const volCls = geometry.volume;
-  if (volCls && volCls.usable) {
-    secundarias.volume = volCls.ratio >= 0.3;
-    secundarias.volume_forte = volCls.ratio >= 1.0;
-  } else { travasIndisponiveis.push("volume", "volume_forte"); }
-  if (rsiS.status === "AVAILABLE") secundarias.rsi = rsiS.value >= 25 && rsiS.value <= 75; else travasIndisponiveis.push("rsi");
-  if (i.macd && i.macd.crossover !== undefined && i.macd.crossover !== null) secundarias.macd = i.macd.crossover !== "CRUZAMENTO_BAIXA"; else travasIndisponiveis.push("macd");
-  if (pctBS.status === "AVAILABLE") secundarias.bollinger = pctBS.value <= 100; else travasIndisponiveis.push("bollinger"); // reprova se %B>100
-
-  Object.assign(travas, secundarias);
-
-  const criticas = ["rr","stop_viavel","tendencia","upside","nao_sobrecomprado"];
-  const criticasFalhas = criticas.filter(k => !travas[k]);
-  const secundariasAprovadas = Object.keys(secundarias).filter(k => secundarias[k]).length;
-
-  // R/R e sempre obrigatorio. Das outras 4 criticas permite 1 falha.
-  const rrOk = travas.rr;
-  const outrasCriticas = ["stop_viavel","tendencia","upside","nao_sobrecomprado"];
-  const outrasFalhas = outrasCriticas.filter(k => !travas[k]);
-  const passouCriticas = rrOk && outrasFalhas.length <= 1;
-  const passouSecundarias = secundariasAprovadas >= 2;
-  const passou = passouCriticas && passouSecundarias;
-
+  // Travas vem do nucleo (evaluateGates): cada uma com valor, limiar, PASS/FAIL/UNAVAILABLE e motivo. R/R obrigatorio; das outras 4 criticas permite 1 falha; secundarias >= 2.
+  const GE = AtlasCore.evaluateGates(geometry, { rsi: ind.indicadores?.rsi?.rsi_ponderado, pctB: ind.indicadores?.bollinger?.pctB, macdCrossover: i.macd ? i.macd.crossover : undefined });
+  GE.gates.forEach(x => { if (x.status === "UNAVAILABLE") travasIndisponiveis.push(x.id); else travas[x.id] = x.status === "PASS"; });
+  const upsideToResistPct = AtlasCore.indicatorStatus(geometry.upsideToResistancePct).value;
+  const criticasFalhas = GE.criticalFailed.concat(GE.gates.filter(x => x.critical && x.status === "UNAVAILABLE" && x.id === "rr").map(x => x.id));
+  const secundariasAprovadas = GE.secondaryPassed;
+  const passou = GE.passed;
   const aprovadas = Object.values(travas).filter(Boolean).length;
   const total = Object.keys(travas).length;
 
@@ -1906,7 +1926,7 @@ function calcTravas(ind, quote, forcaRelativa, geometryOverride) {
   const dataCoverage = Math.round(total / (total + travasIndisponiveis.length) * 100);
 
   return {
-    passou, aprovadas, total, travas, criticasFalhas, secundariasAprovadas,
+    passou, aprovadas, total, travas, criticasFalhas, secundariasAprovadas, gates: GE.gates, gateSummary: GE.text, gateLines: GE.lines,
     camadaResistencia, forcaRelativa,
     travasIndisponiveis, dataCoverage, geometry, governingHorizon: "30D"
   };
@@ -3084,7 +3104,8 @@ function buildIndicatorsContext(ind, geometry) {
     const m = AtlasCore.num(media);
     if (m === null || precoNum === null) return nome+"=INDISPONIVEL | price_vs_"+nome.toLowerCase()+"=UNKNOWN\n";
     const dist = AtlasCore.maDistancePct(precoNum, m);
-    return nome+"="+m.toFixed(2)+" | price_vs_"+nome.toLowerCase()+"="+enumv+" | distancia="+AtlasCore.fmtPct(dist)+"\n";
+    const md = geo.maDistances && geo.maDistances[nome.toLowerCase()];
+    return nome+"="+m.toFixed(2)+" | price_vs_"+nome.toLowerCase()+"="+enumv+" | distancia="+AtlasCore.fmtPct(dist)+(md && md.distanceAbs !== null ? " | distancia_abs=R$"+md.distanceAbs.toFixed(2) : "")+"\n";
   }
   const mediasCtx = "\n\n=== POSICAO_VS_MEDIAS (OBRIGATORIO - NAO CONTRADIGA ESTES VALORES) ===\n"
     + "Preco base: "+(precoNum===null?"N/D":precoNum.toFixed(2))+"\n"
@@ -3471,6 +3492,7 @@ function applyDeterministicTravas(data, indicators, quote, geometry) {
   data.trav.rr = !!tc.travas.rr;
   data.trav.rsi = ("rsi" in tc.travas) ? !!tc.travas.rsi : false; // RSI indisponivel: nao aprova (e nao vira neutro)
   data._travasIndisponiveis = tc.travasIndisponiveis;
+  data.gates = tc.gates; data.gateSummary = tc.gateSummary; data.gateLines = tc.gateLines; if (typeof console !== "undefined") console.info("[ATLAS][GATES]\n" + (tc.gateLines || []).join("\n"));
   return data;
 }
 
@@ -3746,7 +3768,7 @@ function renderResult(d, quote, indicators, geometry) {
     +'<div style="font-family:Rajdhani,sans-serif;font-size:30px;font-weight:700;letter-spacing:2px">'+d.ticker+'</div>'
     +'<div style="font-size:12px;color:var(--sub);margin-bottom:14px">'+(d.nome||"")+" - "+(d.setor||"")+" - "+(d.mercado||"")+'</div>'
     +'<div style="display:inline-flex;align-items:center;gap:10px;padding:10px 18px;font-family:Rajdhani,sans-serif;font-size:22px;font-weight:700;letter-spacing:3px;color:'+sigC+';background:'+sigC+'22;border:1px solid '+sigC+'55">'+sig+'</div>'
-    +'<div style="margin-top:10px;font-family:monospace;font-size:9px;color:var(--dim)">CONSENSO '+consO.text+' | '+travOk+'/7 TRAVAS OK</div>'
+    +'<div style="margin-top:10px;font-family:monospace;font-size:9px;color:var(--dim)">CONSENSO '+consO.text+' | '+(d.gateSummary||(travOk+' travas (LLM)'))+'</div>'
     +(d.variacao_hoje?'<div style="margin-top:6px;font-family:monospace;font-size:9px;color:'+(String(d.variacao_hoje).startsWith("-")?"var(--red)":"var(--green)")+'">HOJE: '+d.variacao_hoje+(Math.abs(parseFloat(d.variacao_hoje))>15?' ⚠ DADO SUSPEITO':'')+'</div>':"")
     +'</div>'
     +'<div style="background:var(--card);border:1px solid var(--hi);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;padding:18px;">'
@@ -3785,7 +3807,9 @@ function renderResult(d, quote, indicators, geometry) {
       +'<div style="font-size:9px;color:var(--sub);margin-top:5px;line-height:1.4">'+String(s.r||"")+'</div></div>';}).join(""):"")
     +'</div>';
 
-  const trav = sec("7 TRAVAS DE SEGURANCA")
+  const gatesHtml = (d.gates && d.gates.length) ? sec("TRAVAS DETERMINISTICAS (valor / limiar / resultado)")
+    +'<div style="font-family:monospace;font-size:10px;margin-bottom:10px;">'+d.gates.map(x=>'<div style="display:flex;gap:8px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.05)"><span style="width:44px;color:'+(x.status==="PASS"?"var(--green)":x.status==="FAIL"?"var(--red)":"var(--dim)")+'">'+(x.status==="UNAVAILABLE"?"N/D":x.status)+'</span><span style="flex:1">'+x.label+(x.critical?' *':'')+'</span><span style="color:var(--sub)">'+String(x.reason||"")+'</span></div>').join("")+'<div style="color:var(--dim);margin-top:4px">'+d.gateSummary+' (* = critica)</div></div>' : "";
+  const trav = gatesHtml + sec("TRAVAS DO MODELO (julgamento do LLM, nao deterministicas)")
     +'<div style="display:grid;grid-template-columns:repeat(7,1fr);gap:6px;margin-bottom:10px;">'
     +(d.trav?Object.entries(d.trav).map(([k,ok])=>'<div style="background:var(--card);border:1px solid '+(ok?"rgba(0,255,136,.25)":"rgba(255,51,85,.25)")+';padding:10px 6px;text-align:center;">'
       +'<div style="font-size:14px;margin-bottom:4px">'+(ok?"OK":"X")+'</div>'
@@ -6361,7 +6385,7 @@ async function investigateEvent(ticker, setor, trig) {
 async function fundamentalFallback(ticker, setor) {
   const fields = '"fields":{"revenue":{"value":null,"unit":"R$ mi","period":"3T26","source_url":""},"ebitda":{...},"ebit":{...},"netIncome":{...},"marginNetConsolidated":{...},"marginNetRental":{...},"marginEbitdaConsolidated":{...},"marginEbitdaRac":{...},"marginEbitdaGtf":{...},"marginEbitdaRentalTotal":{...},"marginEbitdaUsedCars":{...},"roic":{"period":"3T26 LTM"},"roe":{"period":"3T26 LTM"},"netDebt":{...},"netDebtEbitda":{...},"revenueGrowthYoy":{...},"freeCashFlow":{...}}';
   const geo = '"geography":{"operationalPresence":"Brazil|global|mixed|unknown","internationalDebt":true,"foreignRevenuePct":null,"foreignRevenueEvidence":"url ou vazio"}';
-  const ENTITY_RULES = " ENTIDADE (obrigatorio): inclua no JSON o bloco \"entity\":{\"issuer\":\"razao social do emissor\",\"cnpj\":\"\",\"ticker\":\""+ticker+"\",\"document\":\"documento de origem, ex.: Release 3T26 / ITR 3T26\"} e, em CADA campo, \"scope\":\"CONSOLIDATED\" ou \"SEGMENT\" (com \"segment\" quando SEGMENT) e \"unit\" na unidade ORIGINAL do documento. NUNCA devolva valor de segmento (RAC, GTF, Seminovos) ou de outra empresa do grupo como consolidado; se o documento for de outra entidade, devolva value=null.";
+  const ENTITY_RULES = " ENTIDADE (obrigatorio): inclua no JSON o bloco \"entity\":{\"issuer\":\"razao social do emissor\",\"cnpj\":\"\",\"ticker\":\""+ticker+"\",\"document\":\"documento de origem, ex.: Release 3T26 / ITR 3T26\"} e, em CADA campo, \"scope\":\"CONSOLIDATED\" ou \"SEGMENT\" (com \"segment\" quando SEGMENT) e \"unit\" na unidade ORIGINAL do documento. NUNCA devolva valor de segmento (RAC, GTF, Seminovos) ou de outra empresa do grupo como consolidado; se o documento for de outra entidade, devolva value=null. IDENTIDADE DA METRICA (obrigatorio em netDebtEbitda, roe e roic): inclua \"metric\":{\"id\":\"NET_DEBT_TO_EBITDA|ROE|ROIC\",\"numerator\":\"NET_DEBT|NET_INCOME_LTM|NOPAT_LTM\",\"denominator\":\"EBITDA_LTM|EBITDA_LTM_COVENANT|EQUITY_AVG_LTM|INVESTED_CAPITAL_AVG_LTM\",\"calculationBasis\":\"como o release calcula\"}. Use SOMENTE o indice com o nome exato pedido, como divulgado; NAO devolva o indice calculado com EBITDA anualizado do trimestre, divida bruta ou outra razao parecida (devolva value=null se o release nao trouxer a metrica pedida).";
   const common = ENTITY_RULES + " Cada campo = {value, unit, period, source_url, denominator} (denominator = base do indice, ex.: 'lucro liquido LTM / patrimonio liquido medio'; ROE e ROIC devem ser os LTM do release, nao anualizacao do trimestre); dinheiro em R$ milhoes, percentuais como numero (14.7), multiplos como numero (2.56). Use value=null se nao achar; NAO estime nem converta de memoria. NAO misture margem CONSOLIDADA com margem do segmento RENTAL (campos distintos). 'geography': operationalPresence = onde a empresa OPERA; internationalDebt = tem emissoes/divida em moeda estrangeira; foreignRevenuePct SOMENTE se o RI/ITR informar receita no exterior (senao null) - NAO infira receita externa a partir de divida externa. Retorne APENAS JSON: {"+fields+","+geo+"}";
   const p1 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Busque SOMENTE fontes PRIMARIAS: o release de resultados / central de resultados do ULTIMO trimestre no site de Relacoes com Investidores (RI) da companhia, e o ITR/DFP na CVM (rad.cvm.gov.br) ou B3. NAO use portais, blogs ou agregadores."+common;
   const p2 = "Use a ferramenta de busca web. Empresa B3: "+ticker+(setor?" (setor: "+setor+")":"")+". Fontes primarias nao trouxeram dados suficientes. Busque fontes secundarias confiaveis (consenso, portais financeiros) para os campos ainda ausentes; informe sempre a URL e o periodo."+common;
