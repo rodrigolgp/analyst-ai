@@ -1346,7 +1346,7 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
       + 'MFI_INTERPRETACAO=' + g.mfi.text + '\n'
       + 'VWAP_INTERPRETACAO=' + g.vwapReading.text + '\n'
       + 'VOLUME=' + g.volume.label + (g.volume.ratio !== null ? ' (' + g.volume.ratio.toFixed(2) + 'x)' : '') + ' | Volume e fator de CONFIRMACAO, nunca veto: NAO use "red flag" para volume.' + (g.volume.info ? ' ' + g.volume.info : '') + '\n'
-      + 'ABOVE = preco acima da media; BELOW = abaixo; UNKNOWN = dado indisponivel (nao comente).\n'
+      + 'ABOVE = PRECO acima da media (nunca "MM acima do preco" quando ABOVE); BELOW = PRECO abaixo da media; AT_MA = preco praticamente na media; PREFIRA copiar o texto DIST_MMxx pronto; UNKNOWN = dado indisponivel (nao comente).\n'
       + '=== FIM VALORES OFICIAIS ===\n';
   }
 
@@ -1415,6 +1415,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
         if ((dir === 'abaixo' && pv[k] === 'ABOVE') || (dir === 'acima' && pv[k] === 'BELOW')) out.push({ severity: 'BLOCK', issue: 'Texto diz ' + dir + ' da MM' + k + ' mas price_vs_mm' + k + '=' + pv[k] });
       }
     }
+    { const INV = /\bMM\s*(9|21|50|200)\s+(?:est[aá]\s+|fica\s+)?(acima|abaixo)\s+d[oa]\s+(?:pre[cç]o|cota[cç][aã]o)/gi; let w; while ((w = INV.exec(t)) !== null) { const k = Number(w[1]), st = pv[k], d = w[2].toLowerCase(); if (!st || st === 'UNKNOWN') continue;
+      const ok = (d === 'acima' && st === 'BELOW') || (d === 'abaixo' && st === 'ABOVE'); if (!ok) out.push({ severity: 'BLOCK', issue: 'Inversao semantica: "MM' + k + ' ' + d + ' do preco" mas price_vs_mm' + k + '=' + st + ' (ABOVE = PRECO acima da media; escreva "preco ' + (st === 'ABOVE' ? 'acima' : st === 'BELOW' ? 'abaixo' : 'na') + ' da MM' + k + '")' }); } }
     const rrList = [g.rewardRisk15d, g.rewardRisk30d].filter(v => v !== null && v !== undefined);
     if (/\b1\s*:\s*\d+(?:[.,]\d+)?\b/.test(t) && /r\/?r|risco|reward/i.test(t)) out.push({ severity: 'BLOCK', issue: 'Notacao R/R 1:X fora do padrao "X,XX : 1"' });
     const re = /(\d+(?:[.,]\d+)?)\s*:\s*1\b/g; let r;
@@ -1754,9 +1756,9 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
     return res('WATCH', ['sem condicao objetiva de entrada' + (hard ? ' | ' + blockers.join(', ') : '') + (!hasZone ? ' | sem zona viavel' : '')], ['assimetria e entry score melhores']);
   }
   // ---------- PREDICTION ENGINE (direcao por horizonte; NAO e probabilidade) ----------
-  const FAMILIES = ['TREND', 'MOMENTUM', 'VOLATILITY', 'FLOW', 'STRUCTURE', 'EVENT', 'FUNDAMENTAL', 'MACRO', 'RELATIVE_STRENGTH'];
+  const FAMILIES = ['TREND', 'MOMENTUM', 'FLOW', 'STRUCTURE', 'EVENT', 'FUNDAMENTAL', 'MACRO', 'RELATIVE_STRENGTH'];
   // VOLATILITY = 0 em todos os horizontes: nao entra no directionalScore (ver predictionFamilies)
-  const HORIZON_WEIGHTS = { 5: { TREND: .10, MOMENTUM: .25, VOLATILITY: 0, FLOW: .15, STRUCTURE: .20, EVENT: .15, FUNDAMENTAL: 0, MACRO: 0, RELATIVE_STRENGTH: .10 }, 15: { TREND: .20, MOMENTUM: .15, VOLATILITY: 0, FLOW: .10, STRUCTURE: .15, EVENT: .10, FUNDAMENTAL: .10, MACRO: .05, RELATIVE_STRENGTH: .10 }, 30: { TREND: .25, MOMENTUM: .08, VOLATILITY: 0, FLOW: .05, STRUCTURE: .10, EVENT: .08, FUNDAMENTAL: .20, MACRO: .10, RELATIVE_STRENGTH: .10 } };
+  const HORIZON_WEIGHTS = { 5: { TREND: .10, MOMENTUM: .25, FLOW: .15, STRUCTURE: .20, EVENT: .15, FUNDAMENTAL: 0, MACRO: 0, RELATIVE_STRENGTH: .10 }, 15: { TREND: .20, MOMENTUM: .15, FLOW: .10, STRUCTURE: .15, EVENT: .10, FUNDAMENTAL: .10, MACRO: .05, RELATIVE_STRENGTH: .10 }, 30: { TREND: .25, MOMENTUM: .08, FLOW: .05, STRUCTURE: .10, EVENT: .08, FUNDAMENTAL: .20, MACRO: .10, RELATIVE_STRENGTH: .10 } };
   const DIR_THRESHOLD = { 5: 12, 15: 15, 30: 18 };
   function predictionFamilies(feat, trend, ctx, geometry, ladder, free) {
     ctx = ctx || {}; const F = {}, avg = (a) => { a = a.filter(x => x !== null && x !== undefined && Number.isFinite(x)); return a.length ? meanOf(a) : null; }, sc = (v) => v === null ? null : clamp(v * 100, -100, 100);
@@ -1952,8 +1954,8 @@ select{background:var(--card);border:1px solid var(--hi);color:var(--txt);paddin
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.AtlasCore = api;
 })(typeof window !== 'undefined' ? window : globalThis);
 /* ATLAS-ENGINE-END */
-const APP_VERSION = '2.0.3';
-const BUILD_ID = '2.0.3+d5674c2c';
+const APP_VERSION = '2.0.4';
+const BUILD_ID = '2.0.4+692e1adf';
 function buildInfoText() { return "APP_VERSION=" + APP_VERSION + " | ENGINE_SCHEMA_VERSION=" + AtlasCore.ENGINE_SCHEMA_VERSION + " | PHASE2_VERSION=" + AtlasCore.PHASE2_VERSION + " | BUILD_ID=" + BUILD_ID; }
 function showBuildInfo() { try { console.info("[ATLAS][BUILD]", BUILD_ID, AtlasCore.ENGINE_SCHEMA_VERSION, AtlasCore.PHASE2_VERSION); var el = document.getElementById("buildInfo"); if (el) el.textContent = buildInfoText(); } catch (e) {} }
 try { if (typeof document !== "undefined" && document.addEventListener) document.addEventListener("DOMContentLoaded", showBuildInfo); } catch (e) {}
